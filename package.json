@@ -1,6 +1,6 @@
 {
   "name": "@bryntum/pdf-export-server",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "description": "Standalone PDF export server",
   "keywords": [
     "bryntum",
