@@ -1,0 +1,216 @@
+name: Security patch
+
+# Runs every day at midnight UTC, can also be started manually (Actions → Security patch → Run workflow).
+# Order of operations:
+#   1. Docker Scout report for the published image
+#   2. npm audit for the app, advisory check for the npm packages installed globally in the image
+#   3. bump vulnerable packages in package.json (`overrides`) and in the npm swaps of the Dockerfile
+#   4. build the image without cache (tests run during the build)
+#   5. Docker Scout report and global packages check for the new image
+#   6. open (or update) a pull request with the report: initial state, updates applied, new state.
+#      When there is nothing to commit but something still needs attention, an issue is opened instead.
+# Details and setup: docs/security-patch.md
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: 'Dry run (report only, no pull request or issue)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-patch
+  cancel-in-progress: false
+
+env:
+  PUBLISHED_IMAGE: bryntum/pdf-export-server:latest
+  LOCAL_IMAGE: pdf-export-server:security-patch
+  PATCH_BRANCH: security-patch/auto
+  LABEL: security-patch
+
+jobs:
+  patch:
+    name: Scan and patch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      # A pull request opened with the default token does not start the CI workflow. Set the
+      # SECURITY_PATCH_TOKEN secret (PAT or GitHub App token) to have CI run on it.
+      GH_TOKEN: ${{ secrets.SECURITY_PATCH_TOKEN || github.token }}
+      # Comma-separated GitHub logins to request review from / assign, they get notified by GitHub
+      NOTIFY: ${{ vars.SECURITY_PATCH_NOTIFY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.SECURITY_PATCH_TOKEN || github.token }}
+
+      - name: Use Node.js 24.x
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.x
+
+      - name: Prepare
+        run: |
+          mkdir -p "${RUNNER_TEMP}/security-patch"
+          echo "WORK=${RUNNER_TEMP}/security-patch" >> "$GITHUB_ENV"
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # 1. Initial state
+      - name: Docker Scout report (published image)
+        uses: docker/scout-action@v1
+        with:
+          command: cves
+          image: ${{ env.PUBLISHED_IMAGE }}
+          sarif-file: ${{ env.WORK }}/scout-before.sarif
+          summary: false
+          write-comment: false
+
+      - name: Check Docker Scout report
+        run: test -s "${WORK}/scout-before.sarif" || { echo "::error::Docker Scout did not write a report"; exit 1; }
+
+      - name: Audit global npm packages (published image)
+        run: |
+          docker pull --quiet "${PUBLISHED_IMAGE}"
+          node scripts/security-patch.js global --image "${PUBLISHED_IMAGE}" --out "${WORK}/global-before.json"
+
+      # 2. npm audit + updates in package.json and Dockerfile
+      - name: Audit and patch
+        id: apply
+        run: node scripts/security-patch.js apply --dir "${WORK}"
+
+      # 3. Tests run during the build, see `RUN npm run test` in the Dockerfile
+      - name: Build image without cache
+        if: steps.apply.outputs.work == 'true'
+        run: docker build --no-cache --pull --tag "${LOCAL_IMAGE}" .
+
+      # 4. New state
+      - name: Docker Scout report (new image)
+        if: steps.apply.outputs.work == 'true'
+        uses: docker/scout-action@v1
+        with:
+          command: cves
+          image: local://${{ env.LOCAL_IMAGE }}
+          sarif-file: ${{ env.WORK }}/scout-after.sarif
+          summary: false
+          write-comment: false
+
+      - name: Audit global npm packages (new image)
+        if: steps.apply.outputs.work == 'true'
+        run: |
+          test -s "${WORK}/scout-after.sarif" || { echo "::error::Docker Scout did not write a report"; exit 1; }
+          node scripts/security-patch.js global --image "${LOCAL_IMAGE}" --out "${WORK}/global-after.json"
+
+      - name: Report
+        id: report
+        run: |
+          node scripts/security-patch.js report --dir "${WORK}" \
+            --image-before "${PUBLISHED_IMAGE}" --image-after "${LOCAL_IMAGE}"
+          cat "${WORK}/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create label
+        if: ${{ !inputs.dry-run }}
+        run: |
+          gh label create "${LABEL}" --color B60205 --force \
+            --description "Opened by the Security patch workflow"
+
+      # 5. Pull request. The branch is owned by this workflow and is overwritten on every run.
+      - name: Open or update pull request
+        if: ${{ !inputs.dry-run && steps.report.outputs.updates != '0' }}
+        env:
+          LEVEL: ${{ steps.report.outputs.level }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          FILES="package.json package-lock.json Dockerfile"
+
+          case "${LEVEL}" in
+            major) TITLE="Security patches (MAJOR updates, testing required)" ;;
+            minor) TITLE="Security patches (minor updates, review required)" ;;
+            *)     TITLE="Security patches" ;;
+          esac
+
+          # Do not push the same changes every day, that would notify reviewers again
+          if git fetch --quiet origin "${PATCH_BRANCH}" 2>/dev/null && git diff --quiet FETCH_HEAD -- ${FILES}; then
+            echo "Branch ${PATCH_BRANCH} already has these changes"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email 'github-actions[bot]@users.noreply.github.com'
+            git checkout -B "${PATCH_BRANCH}"
+            git add ${FILES}
+            git commit -m "Security patches"
+            git push --force origin "${PATCH_BRANCH}"
+          fi
+
+          PR=$(gh pr list --head "${PATCH_BRANCH}" --state open --json number --jq '.[0].number // empty')
+          if [ -z "${PR}" ]; then
+            ARGS=()
+            if [ -n "${NOTIFY}" ]; then
+              ARGS+=(--reviewer "${NOTIFY}" --assignee "${NOTIFY}")
+            fi
+            gh pr create --base "${BASE}" --head "${PATCH_BRANCH}" --title "${TITLE}" \
+              --body-file "${WORK}/report.md" --label "${LABEL}" "${ARGS[@]}"
+          else
+            gh pr edit "${PR}" --title "${TITLE}" --body-file "${WORK}/report.md"
+            echo "Updated pull request #${PR}"
+          fi
+
+      # Nothing to commit, but a release is needed (fixed by the rebuild) or something has to be patched manually
+      - name: Open or update issue
+        if: ${{ !inputs.dry-run && steps.report.outputs.updates == '0' && steps.report.outputs.attention == 'true' }}
+        env:
+          FINGERPRINT: ${{ steps.report.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          TITLE="Security patch: action needed"
+          ISSUE=$(gh issue list --label "${LABEL}" --state open --search "in:title \"${TITLE}\"" --json number --jq '.[0].number // empty')
+          if [ -z "${ISSUE}" ]; then
+            ARGS=()
+            if [ -n "${NOTIFY}" ]; then
+              ARGS+=(--assignee "${NOTIFY}")
+            fi
+            gh issue create --title "${TITLE}" --body-file "${WORK}/report.md" --label "${LABEL}" "${ARGS[@]}"
+          elif gh issue view "${ISSUE}" --json body --jq .body | grep -q "security-patch-fingerprint:${FINGERPRINT}"; then
+            echo "Issue #${ISSUE} already describes this state"
+          else
+            gh issue edit "${ISSUE}" --body-file "${WORK}/report.md"
+            gh issue comment "${ISSUE}" --body "Findings changed, the description is updated. [Workflow run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          fi
+
+      - name: Close issues when nothing is left
+        if: ${{ !inputs.dry-run && steps.report.outputs.updates == '0' && steps.report.outputs.attention == 'false' }}
+        run: |
+          for ISSUE in $(gh issue list --label "${LABEL}" --state open --json number --jq '.[].number'); do
+            gh issue close "${ISSUE}" --comment "No patchable vulnerabilities left in ${PUBLISHED_IMAGE}."
+          done
+
+      - name: Report failure
+        if: ${{ failure() && !inputs.dry-run }}
+        run: |
+          TITLE="Security patch: workflow failed"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          gh label create "${LABEL}" --color B60205 --force || true
+          ISSUE=$(gh issue list --label "${LABEL}" --state open --search "in:title \"${TITLE}\"" --json number --jq '.[0].number // empty')
+          if [ -z "${ISSUE}" ]; then
+            ARGS=()
+            if [ -n "${NOTIFY}" ]; then
+              ARGS+=(--assignee "${NOTIFY}")
+            fi
+            gh issue create --title "${TITLE}" --label "${LABEL}" "${ARGS[@]}" \
+              --body "The Security patch workflow failed: ${RUN_URL}. If the image build failed, the updates it applied break the build or the tests."
+          else
+            gh issue comment "${ISSUE}" --body "Failed again: ${RUN_URL}"
+          fi
