@@ -69,12 +69,26 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 1. Initial state
+      # 1. Initial state. The Release workflow attaches the SBOM of the image to the release: it lists system
+      # packages and npm packages (app and global) of the published image, reports are run on it and the
+      # image is not pulled. Releases made before that have no SBOM, the image itself is scanned then.
+      - name: Download SBOM of the published image
+        id: sbom
+        run: |
+          if gh release download --pattern sbom.spdx.json --dir "${WORK}"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "target=sbom://${WORK}/sbom.spdx.json" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The latest release has no SBOM, the published image is scanned instead"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "target=${PUBLISHED_IMAGE}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Docker Scout report (published image)
         uses: docker/scout-action@v1
         with:
           command: cves
-          image: ${{ env.PUBLISHED_IMAGE }}
+          image: ${{ steps.sbom.outputs.target }}
           sarif-file: ${{ env.WORK }}/scout-before.sarif
           summary: false
           write-comment: false
@@ -84,8 +98,12 @@ jobs:
 
       - name: Audit global npm packages (published image)
         run: |
-          docker pull --quiet "${PUBLISHED_IMAGE}"
-          node scripts/security-patch.js global --image "${PUBLISHED_IMAGE}" --out "${WORK}/global-before.json"
+          if [ "${{ steps.sbom.outputs.found }}" = "true" ]; then
+            node scripts/security-patch.js global --sbom "${WORK}/sbom.spdx.json" --out "${WORK}/global-before.json"
+          else
+            docker pull --quiet "${PUBLISHED_IMAGE}"
+            node scripts/security-patch.js global --image "${PUBLISHED_IMAGE}" --out "${WORK}/global-before.json"
+          fi
 
       # 2. npm audit + updates in package.json and Dockerfile
       - name: Audit and patch

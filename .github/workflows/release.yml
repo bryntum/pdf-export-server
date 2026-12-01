@@ -6,7 +6,8 @@ name: Release
 #   2. run tests
 #   3. build & push Docker image (so a broken image never produces a git tag)
 #   4. commit, tag, push
-#   5. publish GitHub Release. Notes are taken from releases/release.md (required for a major release), which is
+#   5. generate SBOM of the pushed image (sbom.spdx.json), it is attached to the release
+#   6. publish GitHub Release. Notes are taken from releases/release.md (required for a major release), which is
 #      renamed to releases/<version>.md and replaced with an empty file. When it is empty, notes are
 #      auto-generated (.github/release.yml)
 on:
@@ -134,12 +135,27 @@ jobs:
           git push origin HEAD
           git push origin "${{ steps.bump.outputs.tag }}"
 
+      # SBOM lists everything installed in the pushed image: system packages, npm packages of the app and the
+      # global ones. It is attached to the release, so reports can be run on it without pulling the image
+      # (the Security patch workflow does that). A failure here does not fail the release.
+      - name: Generate SBOM
+        if: ${{ !inputs.dry-run }}
+        continue-on-error: true
+        uses: docker/scout-action@v1
+        with:
+          command: sbom
+          image: bryntum/pdf-export-server:${{ steps.bump.outputs.new_version }}
+          format: spdx
+          output: sbom.spdx.json
+          summary: false
+
       - name: Create GitHub Release
         if: ${{ !inputs.dry-run }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.bump.outputs.tag }}
           name: ${{ steps.bump.outputs.tag }}
+          files: sbom.spdx.json
           # Empty path means there are no written notes for this version
           body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: ${{ steps.notes.outputs.path == '' }}

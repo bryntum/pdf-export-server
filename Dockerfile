@@ -69,14 +69,16 @@ RUN groupadd -r pptruser && useradd -r -g pptruser -G audio,video pptruser \
 # Run everything after as non-privileged user.
 USER pptruser
 
-COPY --chown=pptruser:pptruser ["package.json", "/home/pptruser/"]
+COPY --chown=pptruser:pptruser ["package.json", "package-lock.json", "/home/pptruser/"]
 
 WORKDIR /home/pptruser
 
 # npm 12 blocks install scripts of dependencies by default. @muhammara/native downloads its prebuilt binary
 # in an install script, it is allowed by `allowScripts` in package.json
+# Dependencies are installed from package-lock.json, so the image has exactly the versions which were tested
+# and audited. `npm ci` fails when the lockfile does not match package.json (including `overrides`)
 # Clear npm cache at end to prevent stale version info in Docker Scout SBOM
-RUN npm i \
+RUN npm ci \
     && npm cache clean --force \
     && rm -rf /home/pptruser/.npm/_logs
 

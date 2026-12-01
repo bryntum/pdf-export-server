@@ -5,8 +5,10 @@
 // See docs/security-patch.md.
 //
 //   node scripts/security-patch.js global --image <image> --out <file> [--platform linux/amd64]
+//   node scripts/security-patch.js global --sbom <spdx file> --out <file>
 //       Lists npm packages installed globally in the image (npm itself and what it bundles) and checks
 //       them against the npm advisory database. `npm audit` cannot do that, it refuses to run globally.
+//       The list is taken from the running image, or from its SBOM (published with every release).
 //
 //   node scripts/security-patch.js apply --dir <dir> [--dry-run]
 //       Reads <dir>/scout-before.sarif and <dir>/global-before.json (both optional), runs `npm audit`,
@@ -297,15 +299,52 @@ const found = [];
 console.log(JSON.stringify(found));
 `;
 
+// npm packages listed in an SPDX SBOM of the image (`docker scout sbom --format spdx`), with the directory
+// each one is installed to: [{ name, version, path }]
+function sbomNpmPackages(file) {
+    const sbom = readJson(file);
+    const files = new Map((sbom.files || []).map(f => [f.SPDXID, f.fileName]));
+    const manifests = new Map();
+    for (const relationship of sbom.relationships || []) {
+        const fileName = files.get(relationship.relatedSpdxElement);
+        if (fileName && fileName.endsWith('package.json')) {
+            manifests.set(relationship.spdxElementId, [...(manifests.get(relationship.spdxElementId) || []), fileName]);
+        }
+    }
+    const packages = [];
+    for (const entry of sbom.packages || []) {
+        const ref = (entry.externalRefs || []).find(r => r.referenceType === 'purl');
+        const purl = parsePurl(ref && ref.referenceLocator);
+        if (purl && purl.type === 'npm') {
+            for (const fileName of manifests.get(entry.SPDXID) || []) {
+                packages.push({
+                    name    : purl.name,
+                    version : purl.version,
+                    path    : '/' + path.posix.dirname(fileName.replace(/^\/+/, ''))
+                });
+            }
+        }
+    }
+    return packages;
+}
+
 async function commandGlobal(args) {
-    if (!args.image || !args.out) {
-        throw new Error('Usage: global --image <image> --out <file> [--platform <platform>]');
+    if ((!args.image && !args.sbom) || !args.out) {
+        throw new Error('Usage: global (--image <image> [--platform <platform>] | --sbom <spdx file>) --out <file>');
     }
-    const dockerArgs = ['run', '--rm', '--entrypoint', 'node'];
-    if (args.platform) {
-        dockerArgs.push('--platform', args.platform);
+    let packages;
+    if (args.sbom) {
+        // No need to pull and start the image when its SBOM is at hand
+        packages = sbomNpmPackages(args.sbom).filter(pkg => pkg.path.startsWith(GLOBAL_PATH));
+        args.image = args.sbom;
     }
-    const packages = JSON.parse(run('docker', [...dockerArgs, args.image, '-e', LIST_GLOBAL_PACKAGES]));
+    else {
+        const dockerArgs = ['run', '--rm', '--entrypoint', 'node'];
+        if (args.platform) {
+            dockerArgs.push('--platform', args.platform);
+        }
+        packages = JSON.parse(run('docker', [...dockerArgs, args.image, '-e', LIST_GLOBAL_PACKAGES]));
+    }
 
     const request = {};
     for (const pkg of packages) {
