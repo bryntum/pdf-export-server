@@ -34,9 +34,9 @@ RUN apt-get update \
 # @sigstore/verify, @sigstore/bundle and @sigstore/protobuf-specs are in-range patch updates for npm 12
 RUN npm install -g npm@12.2.2 \
     && curl -sfL https://registry.npmjs.org/brace-expansion/-/brace-expansion-5.0.13.tgz -o /tmp/brace-expansion.tgz \
-    && curl -sfL https://registry.npmjs.org/glob/-/glob-14.0.2.tgz -o /tmp/glob.tgz \
+    && curl -sfL https://registry.npmjs.org/glob/-/glob-14.0.6.tgz -o /tmp/glob.tgz \
     && curl -sfL https://registry.npmjs.org/path-scurry/-/path-scurry-3.0.0.tgz -o /tmp/path-scurry.tgz \
-    && curl -sfL https://registry.npmjs.org/minimatch/-/minimatch-11.0.1.tgz -o /tmp/minimatch.tgz \
+    && curl -sfL https://registry.npmjs.org/minimatch/-/minimatch-11.0.8.tgz -o /tmp/minimatch.tgz \
     && curl -sfL https://registry.npmjs.org/@isaacs/nonrecursive-glob-match/-/nonrecursive-glob-match-1.1.0.tgz -o /tmp/nonrecursive-glob-match.tgz \
     && curl -sfL https://registry.npmjs.org/@sigstore/verify/-/verify-4.1.3.tgz -o /tmp/sigstore-verify.tgz \
     && curl -sfL https://registry.npmjs.org/@sigstore/bundle/-/bundle-5.0.1.tgz -o /tmp/sigstore-bundle.tgz \

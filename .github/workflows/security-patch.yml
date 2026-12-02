@@ -112,9 +112,34 @@ jobs:
         run: node scripts/security-patch.js apply --dir "${WORK}"
 
       # 3. Tests run during the build, see `RUN npm run test` in the Dockerfile
+      # A major (or minor) update can break the build or the tests. Then the biggest updates are given up and
+      # the build is repeated: first without major updates, then with patch updates only. What was given up
+      # is listed in the report as needing manual action.
       - name: Build image without cache
         if: steps.apply.outputs.work == 'true'
-        run: docker build --no-cache --pull --tag "${LOCAL_IMAGE}" .
+        run: |
+          level() { node -p "require('${WORK}/updates.json').level"; }
+
+          if docker build --no-cache --pull --tag "${LOCAL_IMAGE}" .; then
+            exit 0
+          fi
+          while true; do
+            case "$(level)" in
+              major) NEXT=minor ;;
+              minor) NEXT=patch ;;
+              *)
+                echo "::error::The image does not build, and there are no bigger updates left to give up"
+                exit 1
+                ;;
+            esac
+            echo "::warning::The image does not build with $(level) updates, retrying with updates up to ${NEXT} level"
+            git checkout -- package.json package-lock.json Dockerfile
+            node scripts/security-patch.js apply --dir "${WORK}" --max-level "${NEXT}"
+            # System packages are fresh after the first attempt, the cache is fine for them now
+            if docker build --tag "${LOCAL_IMAGE}" .; then
+              exit 0
+            fi
+          done
 
       # 4. New state
       - name: Docker Scout report (new image)

@@ -37,6 +37,14 @@ The lowest version above the installed one which no advisory affects. The smalle
 | minor | applied, the pull request is titled "minor updates, review required" |
 | major | applied only when there is no other fix, the pull request is titled "MAJOR updates, testing required" and starts with a warning |
 
+### When the image does not build with the updates
+
+A major update can break the build or the tests (minor ones can too). The workflow then gives up the biggest
+updates and builds again: first without major updates, then with patch updates only. The pull request has
+the updates which work. The ones given up are listed under "Needs manual action" with the vulnerabilities
+they fix: they have to be applied and tested manually. When the image does not build even with patch
+updates only, the workflow fails.
+
 ### When there is no pull request
 
 - Nothing to patch: the workflow ends after the scans, the image is not built.
@@ -119,7 +127,8 @@ Scout needs them to log in.
   node scripts/security-patch.js report --dir tmp/security-patch
   ```
 
-  `apply --dry-run` prints the updates and restores the files.
+  `apply --dry-run` prints the updates and restores the files. `apply --max-level minor` (or `patch`) does
+  not apply bigger updates, it reports them.
 
 ## Limitations
 
