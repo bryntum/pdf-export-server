@@ -69,13 +69,14 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 1. Initial state. The Release workflow attaches the SBOM of the image to the release: it lists system
-      # packages and npm packages (app and global) of the published image, reports are run on it and the
-      # image is not pulled. Releases made before that have no SBOM, the image itself is scanned then.
+      # 1. Initial state. Every release has the SBOM of its image attached: it lists system packages and npm
+      # packages (app and global) of the published image, reports are run on it and the image is not
+      # pulled. Releases made before that have no SBOM, the image itself is scanned then.
       - name: Download SBOM of the published image
         id: sbom
         run: |
-          if gh release download --pattern sbom.spdx.json --dir "${WORK}"; then
+          # No tag given: the latest release
+          if gh release download --pattern sbom.spdx.json --dir "${WORK}" && [ -s "${WORK}/sbom.spdx.json" ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
             echo "target=sbom://${WORK}/sbom.spdx.json" >> "$GITHUB_OUTPUT"
           else

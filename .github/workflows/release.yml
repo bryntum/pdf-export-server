@@ -4,10 +4,11 @@ name: Release
 # Order of operations:
 #   1. bump version locally
 #   2. run tests
-#   3. build & push Docker image (so a broken image never produces a git tag)
-#   4. commit, tag, push
-#   5. generate SBOM of the pushed image (sbom.spdx.json), it is attached to the release
-#   6. publish GitHub Release. Notes are taken from releases/release.md (required for a major release), which is
+#   3. build Docker image
+#   4. generate SBOM of the image with Docker Scout (so an image is never published without it)
+#   5. push Docker image (so a broken image never produces a git tag)
+#   6. commit, tag, push
+#   7. publish GitHub Release with the SBOM (sbom.spdx.json) attached. Notes are taken from releases/release.md (required for a major release), which is
 #      renamed to releases/<version>.md and replaced with an empty file. When it is empty, notes are
 #      auto-generated (.github/release.yml)
 on:
@@ -103,18 +104,46 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      # Docker Scout needs the login as well, so it is done for a dry run too
       - name: Login to DockerHub
-        if: ${{ !inputs.dry-run }}
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push Docker image
+      # The image is built and loaded to the local Docker first, nothing is pushed yet
+      - name: Build Docker image
         uses: docker/build-push-action@v7
         with:
           context: .
-          push: ${{ !inputs.dry-run }}
+          load: true
+          tags: bryntum/pdf-export-server:${{ steps.bump.outputs.new_version }}
+
+      # SBOM lists everything installed in the image: system packages, npm packages of the app and the global
+      # ones. It is published with the release: two releases of the same code can differ in system packages
+      # only, the SBOM is where that is seen. The Security patch workflow runs its reports on it. There is
+      # no other way to get the list for this exact image, so the release is not made without it: a failure
+      # here stops the workflow before the image is pushed.
+      - name: Generate SBOM
+        uses: docker/scout-action@v1
+        with:
+          command: sbom
+          image: local://bryntum/pdf-export-server:${{ steps.bump.outputs.new_version }}
+          format: spdx
+          output: sbom.spdx.json
+          summary: false
+
+      - name: Check SBOM
+        run: |
+          test -s sbom.spdx.json || { echo "::error::Docker Scout did not write the SBOM"; exit 1; }
+
+      # Same build as above, every layer comes from the build cache
+      - name: Push Docker image
+        if: ${{ !inputs.dry-run }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
           tags: |
             bryntum/pdf-export-server:${{ steps.bump.outputs.new_version }}
             bryntum/pdf-export-server:latest
@@ -135,27 +164,15 @@ jobs:
           git push origin HEAD
           git push origin "${{ steps.bump.outputs.tag }}"
 
-      # SBOM lists everything installed in the pushed image: system packages, npm packages of the app and the
-      # global ones. It is attached to the release, so reports can be run on it without pulling the image
-      # (the Security patch workflow does that). A failure here does not fail the release.
-      - name: Generate SBOM
-        if: ${{ !inputs.dry-run }}
-        continue-on-error: true
-        uses: docker/scout-action@v1
-        with:
-          command: sbom
-          image: bryntum/pdf-export-server:${{ steps.bump.outputs.new_version }}
-          format: spdx
-          output: sbom.spdx.json
-          summary: false
-
       - name: Create GitHub Release
         if: ${{ !inputs.dry-run }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.bump.outputs.tag }}
           name: ${{ steps.bump.outputs.tag }}
+          # Attached when the release is created, a release is never changed afterwards
           files: sbom.spdx.json
+          fail_on_unmatched_files: true
           # Empty path means there are no written notes for this version
           body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: ${{ steps.notes.outputs.path == '' }}
