@@ -72,14 +72,14 @@
     "micromatch": {
       "picomatch": "2.3.2"
     },
-    "minimatch": "11.0.8",
+    "minimatch": "11.0.10",
     "picomatch": "4.0.4",
     "qs": "6.16.1",
     "sharp": "0.35.5",
     "tar": "7.5.24",
     "uuid": "14.0.0",
     "@xmldom/xmldom": "0.9.12",
-    "cross-spawn": "7.1.0"
+    "cross-spawn": "7.1.1"
   },
   "engines": {
     "node": ">=24"
