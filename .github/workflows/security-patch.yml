@@ -39,12 +39,17 @@ jobs:
     name: Scan and patch
     runs-on: ubuntu-latest
     permissions:
+      # To start the CI workflow for the pull request
+      actions: write
       contents: write
       pull-requests: write
       issues: write
     env:
-      # A pull request opened with the default token does not start the CI workflow. Set the
-      # SECURITY_PATCH_TOKEN secret (PAT or GitHub App token) to have CI run on it.
+      # With the SECURITY_PATCH_TOKEN secret the pull request starts CI by itself
+      HAS_PATCH_TOKEN: ${{ secrets.SECURITY_PATCH_TOKEN != '' }}
+      # The default token is used unless the SECURITY_PATCH_TOKEN secret (PAT or GitHub App token) is set.
+      # A pull request opened with the default token does not start the CI workflow, this workflow
+      # starts it explicitly then.
       GH_TOKEN: ${{ secrets.SECURITY_PATCH_TOKEN || github.token }}
       # Comma-separated GitHub logins to request review from / assign, they get notified by GitHub
       NOTIFY: ${{ vars.SECURITY_PATCH_NOTIFY }}
@@ -187,10 +192,13 @@ jobs:
             *)     TITLE="Security patches" ;;
           esac
 
+          START_CI=false
+
           # Do not push the same changes every day, that would notify reviewers again
           if git fetch --quiet origin "${PATCH_BRANCH}" 2>/dev/null && git diff --quiet FETCH_HEAD -- ${FILES}; then
             echo "Branch ${PATCH_BRANCH} already has these changes"
           else
+            START_CI=true
             git config user.name 'github-actions[bot]'
             git config user.email 'github-actions[bot]@users.noreply.github.com'
             git checkout -B "${PATCH_BRANCH}"
@@ -207,9 +215,18 @@ jobs:
             fi
             gh pr create --base "${BASE}" --head "${PATCH_BRANCH}" --title "${TITLE}" \
               --body-file "${WORK}/report.md" --label "${LABEL}" "${ARGS[@]}"
+            START_CI=true
           else
             gh pr edit "${PR}" --title "${TITLE}" --body-file "${WORK}/report.md"
             echo "Updated pull request #${PR}"
+          fi
+
+          # GitHub does not run workflows on a pull request opened with the default token, CI has to be
+          # started explicitly: for new commits and for a new pull request. Its checks are attached to the
+          # commit, so they are shown in the pull request.
+          if [ "${START_CI}" = "true" ] && [ "${HAS_PATCH_TOKEN}" != "true" ]; then
+            gh workflow run ci.yml --ref "${PATCH_BRANCH}"
+            echo "Started CI for ${PATCH_BRANCH}"
           fi
 
       # Nothing to commit, but a release is needed (fixed by the rebuild) or something has to be patched manually
