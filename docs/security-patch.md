@@ -25,7 +25,9 @@ It never merges or releases anything: publishing the fix is still a manual run o
    System packages are upgraded by `apt-get upgrade` in the Dockerfile, the rebuild alone fixes them.
 5. **Docker Scout report and global packages check** for the new image.
 6. **Pull request** from the `security-patch/auto` branch with the report: initial state, updates applied,
-   new state. The branch belongs to the workflow and is overwritten on every run, do not commit to it.
+   new state. The branch belongs to the workflow, do not commit to it: it is made again (force-pushed)
+   whenever the updates change or the default branch moves, so it is always one commit on top of the
+   current default branch.
 
 ### Which version is picked
 
