@@ -194,8 +194,13 @@ jobs:
 
           START_CI=false
 
-          # Do not push the same changes every day, that would notify reviewers again
-          if git fetch --quiet origin "${PATCH_BRANCH}" 2>/dev/null && git diff --quiet FETCH_HEAD -- ${FILES}; then
+          # The branch is a single commit on top of the default branch. It is up to date when that commit is
+          # made on top of the current default branch and has the same changes. Otherwise it is made again:
+          # a branch left from an older default branch would be tested with outdated workflows and code.
+          # The same changes are not pushed every day, that would notify reviewers again.
+          BRANCH_BASE=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${PATCH_BRANCH}" --jq '.parents[0].sha' 2>/dev/null || true)
+          if [ "${BRANCH_BASE}" = "$(git rev-parse HEAD)" ] \
+            && git fetch --quiet origin "${PATCH_BRANCH}" 2>/dev/null && git diff --quiet FETCH_HEAD -- ${FILES}; then
             echo "Branch ${PATCH_BRANCH} already has these changes"
           else
             START_CI=true
