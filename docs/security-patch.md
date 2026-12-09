@@ -95,8 +95,11 @@ One of the two is required for the workflow to open pull requests:
 - add a `SECURITY_PATCH_TOKEN` secret: a fine-grained PAT (or a GitHub App token) with read/write access to
   contents, pull requests and issues of this repository.
 
-With the default token GitHub does not start the CI workflow on the pull request. The image is still built
-and tested by the Security patch workflow itself. With `SECURITY_PATCH_TOKEN` CI runs as usual.
+GitHub does not run workflows on a pull request opened with the default token: a CI run is created, but it
+never starts and is marked as failed when the pull request is closed. So the Security patch workflow starts
+the CI workflow for the `security-patch/auto` branch itself, every time it pushes new changes or opens a new
+pull request. The checks are attached to the commit and are shown in the pull request as usual. With
+`SECURITY_PATCH_TOKEN` the pull request starts CI on its own.
 
 `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets are the same ones the Release workflow uses, Docker
 Scout needs them to log in.
