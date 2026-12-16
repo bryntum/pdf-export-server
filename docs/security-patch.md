@@ -1,62 +1,90 @@
 # Automated security patches
 
 The [Security patch](../.github/workflows/security-patch.yml) workflow runs every day at 00:00 UTC. It
-looks for vulnerabilities which already have a fix, applies the fixes and opens a pull request for review.
-It never merges or releases anything: publishing the fix is still a manual run of the Release workflow.
+updates Node.js and the packages to the latest versions allowed, opens a pull request with the updates, and
+tells when a new release is recommended. It never merges or releases anything, and it never changes
+`package.json`.
+
+Looking for known vulnerabilities is not enough. A fix is often released days or weeks before its advisory
+gets to the databases npm audit and Docker Scout read, and some never get there. That is why the workflow
+takes every release `package.json` allows, whether a vulnerability is known or not.
 
 ## What it does
 
 1. **Docker Scout report** for the published image `bryntum/pdf-export-server:latest`. It covers system
-   (Debian) packages and npm packages inside the image. Only findings with a fix available are acted on.
-   The report is run on the [SBOM](#sbom) attached to the latest release, the image is not pulled. When
-   the release has no SBOM, the image itself is scanned.
-2. **npm audit** for the app, and an advisory check for the npm packages installed **globally** in the image
-   (npm itself and everything it bundles). `npm audit` refuses to run globally, so the script takes the
-   list of those packages from the SBOM and asks the same npm advisory database directly. The image is built
-   in stages and the published one has no npm (see [Docker](docker.md)), so there are no global packages in
-   it. The check is kept for images published before that, and in case one is added later.
-3. **Updates**, made by [scripts/security-patch.js](../scripts/security-patch.js). `npm audit fix` is not
-   used, because it does not touch `overrides`:
-   - a vulnerable transitive package gets its `overrides` entry in `package.json` bumped or added,
-   - a vulnerable direct dependency gets its version in `dependencies` bumped,
-   - a vulnerable package bundled with npm gets its tarball version in the `Dockerfile` bumped, when the
-     Dockerfile already swaps that package,
-   - when the new version requires newer versions of other pinned packages, those are bumped too,
-   - `package-lock.json` is regenerated.
-4. **Image build without cache.** Tests run during the build, so a failing update fails the workflow.
-   System packages are upgraded by `apt-get upgrade` in the Dockerfile, the rebuild alone fixes them.
-5. **Docker Scout report and global packages check** for the new image.
-6. **Pull request** from the `security-patch/auto` branch with the report: initial state, updates applied,
-   new state. The branch belongs to the workflow, do not commit to it: it is made again (force-pushed)
-   whenever the updates change or the default branch moves, so it is always one commit on top of the
-   current default branch.
+   (Debian) packages, npm packages and Node.js inside the image. The report is run on the [SBOM](#sbom)
+   attached to the latest release, the image is not pulled. When the release has no SBOM, the image itself
+   is scanned.
+2. **Updates**, made by [scripts/security-patch.js](../scripts/security-patch.js):
+   - **Node.js**: the version in the `Dockerfile` (`FROM node:<version>-trixie-slim AS node`) is set to the
+     latest release of the same major version which has its image on Docker Hub. Releases are listed by
+     nodejs.org, the image of a release is published later, sometimes days later: a release without the
+     image is skipped and taken by one of the next runs. The report tells when security releases are
+     included.
+   - **Packages**: `npm update` moves `package-lock.json` to the latest versions `package.json` allows.
+3. **npm audit** of the updated `package-lock.json`. What is still reported needs a version `package.json`
+   does not allow. The workflow does not change `package.json`: the report names the package, the
+   advisory and the vulnerable versions, a human changes `overrides` or the dependency.
+4. **When something is updated**: the image is built without cache, tests run during the build. Docker Scout
+   report for the new image. A **pull request** is opened from the `security-patch/auto` branch with the
+   report. The branch belongs to the workflow, do not commit to it: it is made again (force-pushed) whenever
+   the updates change or the default branch moves, so it is always one commit on top of the current default
+   branch.
+5. **When nothing is updated**, but a release would fix something or `package.json` has to be changed: an
+   **issue** "Security patch: action needed" is opened with the same report.
 
-### Which version is picked
+### What `package.json` allows
 
-The lowest version above the installed one which no advisory affects. The smallest step wins:
+- Dependencies and `overrides` use `~` ranges: patch releases.
+- `puppeteer` uses `^`: minor releases too.
+- Packages which are not listed in `package.json` follow the ranges of the packages requiring them. Those
+  can allow a minor or a major version.
 
-| Update | What happens |
+So an update is not always a patch release. The report lists every changed package with the size of the
+step and tells whether the server uses it or it is a development dependency.
+
+| Updates of what the server uses | Pull request |
 |---|---|
-| patch | applied |
-| minor | applied, the pull request is titled "minor updates, review required" |
-| major | applied only when there is no other fix, the pull request is titled "MAJOR updates, testing required" and starts with a warning |
+| patch only | "Security patches" or "Package updates" |
+| minor | titled "minor updates, review required", starts with a warning |
+| major | titled "MAJOR updates, testing required", starts with a warning |
 
-### When the image does not build with the updates
+Node.js and the packages the server uses count. Development dependencies and type declarations (`@types`)
+do not raise the level: they are not in the image or have no code, and the tests run with them. They are
+still listed with their level.
 
-A major update can break the build or the tests (minor ones can too). The workflow then gives up the biggest
-updates and builds again: first without major updates, then with patch updates only. The pull request has
-the updates which work. The ones given up are listed under "Needs manual action" with the vulnerabilities
-they fix: they have to be applied and tested manually. When the image does not build even with patch
-updates only, the workflow fails.
+The pull request is titled "Security patches" when a known vulnerability is involved and "Package updates"
+otherwise.
 
-### When there is no pull request
+### When a release is recommended
 
-- Nothing to patch: the workflow ends after the scans, the image is not built.
-- Fixed by the rebuild alone (system packages), or a fix which has to be made manually (for example a
-  package bundled with npm which the Dockerfile does not swap yet): an issue "Security patch: action
-  needed" is opened with the same report. It is updated when findings change and closed automatically
-  when nothing is left.
-- The workflow failed: an issue "Security patch: workflow failed" is opened with a link to the run.
+The report ends with a "Release" section. A new release is recommended when:
+
+- system packages of the published image have a fix (Chromium most often). Building the image installs
+  the latest ones, nothing has to be changed in the repository;
+- an npm package or Node.js with a known vulnerability in the published image is updated or removed on the
+  default branch;
+- the default branch has updates of Node.js or of the packages the server uses which are not released yet:
+  `package-lock.json` and `Dockerfile` of the latest release are compared with the default branch;
+- the pull request updates what the image contains (after it is merged).
+
+Updates of development dependencies alone do not need a release.
+
+The issue stays open until the release is made: the next run after the release finds the published image
+up to date and closes it.
+
+### Pull requests and issues
+
+- One pull request at a time, updated when the updates change. A pull request which was closed without
+  merging is not opened again with the same updates. It comes back when a new version of any package is
+  available.
+- An open pull request is closed when there is nothing to update anymore.
+- The "action needed" issue is updated when the report changes, and closed when a pull request is opened
+  or when nothing needs attention.
+- When the workflow fails, an issue "Security patch: workflow failed" is opened with a link to the run. It
+  is closed by the next successful run. When the image does not build or the tests fail with the updates,
+  the workflow fails: there is no pull request that day, the log tells which update is the cause. To skip
+  it, pin the package in `overrides`.
 
 ## SBOM
 
@@ -65,8 +93,9 @@ the image is pushed. The file lists everything installed in the image, with vers
 
 - system (Debian) packages,
 - npm packages of the app (`/home/pptruser/node_modules`), production dependencies only,
-- npm packages installed globally (`/usr/local/lib/node_modules`), when there are any. Images published
-  before the multi-stage build have npm with everything it bundles and corepack there.
+- Node.js.
+
+The image has no npm, so there are no packages installed globally (see [Docker](docker.md)).
 
 There is no other way to get this list for the exact image, so the release is not made without it: when
 Docker Scout fails, the workflow stops before the image is pushed and nothing is published.
@@ -109,6 +138,9 @@ pull request. The checks are attached to the commit and are shown in the pull re
 `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets are the same ones the Release workflow uses, Docker
 Scout needs them to log in.
 
+`package-lock.json` is written with the npm version the `Dockerfile` installs (`npm install -g npm@...`),
+the workflow reads it from there.
+
 ## Notifications
 
 - Set the repository variable `SECURITY_PATCH_NOTIFY` (Settings → Secrets and variables → Actions →
@@ -117,36 +149,37 @@ Scout needs them to log in.
 - Everybody watching the repository gets the usual notifications about new pull requests and issues.
 - Everything the workflow opens has the `security-patch` label. For Slack, install the GitHub app and run
   `/github subscribe bryntum/pdf-export-server pulls issues +label:"security-patch"` in a channel.
-- The same findings are not reported twice: the branch is pushed and the issue is commented only when
-  something changed.
 
 ## Running it
 
 - Manually: Actions → Security patch → Run workflow. "Dry run" only writes the report to the run summary.
+  Pull requests and issues are only made when it runs on the default branch.
 - Locally, with Docker logged in to Docker Hub (`mkdir tmp/security-patch` first, `tmp` is ignored by git):
 
   ```shell
   docker scout cves bryntum/pdf-export-server:latest --platform linux/amd64 --format sarif --output tmp/security-patch/scout-before.sarif
-  node scripts/security-patch.js global --image bryntum/pdf-export-server:latest --platform linux/amd64 --out tmp/security-patch/global-before.json
   node scripts/security-patch.js apply --dir tmp/security-patch
   docker build --no-cache --pull -t pdf-export-server:security-patch .
   docker scout cves local://pdf-export-server:security-patch --format sarif --output tmp/security-patch/scout-after.sarif
-  node scripts/security-patch.js global --image pdf-export-server:security-patch --out tmp/security-patch/global-after.json
   node scripts/security-patch.js report --dir tmp/security-patch
   ```
 
-  `apply --dry-run` prints the updates and restores the files. `apply --max-level minor` (or `patch`) does
-  not apply bigger updates, it reports them.
+  `apply --dry-run` writes the report data and restores the files. `--released-dir <dir>` with
+  `package-lock.json` and `Dockerfile` of the latest release adds unreleased changes to the report.
 
 ## Limitations
 
 - The image installs dependencies from `package-lock.json` (`npm ci`). A fix released within the allowed
-  version range is not picked up by a rebuild, it has to get into the lockfile: the workflow does that
-  through `overrides`.
-- The workflow still checks out the repository: it needs the script, and it patches `package.json`,
-  `package-lock.json` and `Dockerfile`. The SBOM saves pulling and starting the published image.
-- A vulnerable package bundled with npm which is not swapped in the Dockerfile is only reported.
-- The base image tag (`FROM node:...`) is not bumped.
-- Development dependencies are not in the published image, but they are in `package-lock.json`: npm audit
-  reports them and the workflow patches them, so the tests keep running on patched packages.
+  version range is not picked up by a rebuild, it has to get into the lockfile: `npm update` of the workflow
+  does that.
+- Every release `package.json` allows is taken the day after it is published at the latest. A compromised
+  release of a dependency would be taken as well. The pull request is the place to notice it: nothing is
+  merged or released automatically.
+- A known vulnerability which needs a version `package.json` does not allow is only reported.
+- A fix which neither is allowed by `package.json` nor has a published advisory is not found: for example
+  a vulnerability fixed in a new minor version of a dependency pinned with `~`, before its advisory is out.
+- When one update breaks the build, none of the updates of that day get into a pull request.
+- Node.js is updated within its major version. A new major version is a manual change.
+- Development dependencies are not in the published image, but they are in `package-lock.json`: they are
+  updated and npm audit covers them, so the tests keep running on patched packages.
 - GitHub disables scheduled workflows in a public repository after 60 days without repository activity.

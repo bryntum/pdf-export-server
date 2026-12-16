@@ -119,8 +119,8 @@ jobs:
           load: true
           tags: bryntum/pdf-export-server:${{ steps.bump.outputs.new_version }}
 
-      # SBOM lists everything installed in the image: system packages, npm packages of the app and the global
-      # ones. It is published with the release: two releases of the same code can differ in system packages
+      # SBOM lists everything installed in the image: system packages, npm packages of the app and Node.js.
+      # It is published with the release: two releases of the same code can differ in system packages
       # only, the SBOM is where that is seen. The Security patch workflow runs its reports on it. There is
       # no other way to get the list for this exact image, so the release is not made without it: a failure
       # here stops the workflow before the image is pushed.
