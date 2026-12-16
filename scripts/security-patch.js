@@ -4,19 +4,16 @@
 // Security patch automation, used by .github/workflows/security-patch.yml and runnable locally.
 // See docs/security-patch.md.
 //
-//   node scripts/security-patch.js global --image <image> --out <file> [--platform linux/amd64]
-//   node scripts/security-patch.js global --sbom <spdx file> --out <file>
-//       Lists npm packages installed globally in the image (npm itself and what it bundles) and checks
-//       them against the npm advisory database. `npm audit` cannot do that, it refuses to run globally.
-//       The list is taken from the running image, or from its SBOM (published with every release).
-//
-//   node scripts/security-patch.js apply --dir <dir> [--max-level <major|minor|patch>] [--dry-run]
-//       Reads <dir>/scout-before.sarif and <dir>/global-before.json (both optional), runs `npm audit`,
-//       then bumps vulnerable packages in package.json (`overrides`, or the dependency itself when it is
-//       a direct one) and in the npm swaps of the Dockerfile. Regenerates package-lock.json.
-//       `npm audit fix` is not used on purpose: it does not touch `overrides`.
-//       Updates above --max-level are not applied, they are reported as needing manual action. The workflow
-//       lowers the level when the image does not build with the updates.
+//   node scripts/security-patch.js apply --dir <dir> [--max-level <major|minor|patch>] [--no-refresh] [--dry-run]
+//       Reads <dir>/scout-before.sarif (optional) and runs `npm audit`, then:
+//       - bumps Node.js in the Dockerfile to the latest release of the same major version,
+//       - updates package-lock.json to the latest versions package.json allows (`npm update`). A fix is often
+//         released before its advisory reaches the databases npm audit and Docker Scout read,
+//       - bumps packages which are still vulnerable in package.json: `overrides`, or the dependency itself
+//         when it is a direct one. `npm audit fix` is not used on purpose: it does not touch `overrides`.
+//       Updates above --max-level are not applied, --no-refresh skips `npm update`. What is skipped is
+//       reported as needing manual action. The workflow uses both when the image does not build with the
+//       updates, <dir>/updates.json tells it what to give up next (`fallback`).
 //
 //   node scripts/security-patch.js report --dir <dir>
 //       Builds <dir>/report.md (initial state, updates applied, new state) and sets the workflow outputs.
@@ -31,8 +28,8 @@ const PACKAGE_JSON  = path.join(ROOT, 'package.json');
 const PACKAGE_LOCK  = path.join(ROOT, 'package-lock.json');
 const DOCKERFILE    = path.join(ROOT, 'Dockerfile');
 const REGISTRY      = 'https://registry.npmjs.org';
-const APP_PATH      = '/home/pptruser/node_modules/';
-const GLOBAL_PATH   = '/usr/local/lib/node_modules/';
+const NODE_RELEASES = 'https://nodejs.org/dist/index.json';
+const DOCKER_HUB    = 'https://hub.docker.com/v2';
 const SEVERITIES    = ['critical', 'high', 'medium', 'low', 'unspecified'];
 const MAX_ROUNDS    = 3;
 // Patch updates are applied silently, minor ones are flagged for review, major ones need testing
@@ -101,7 +98,7 @@ function normalizeSeverity(severity) {
 
 //endregion
 
-//region npm registry
+//region Registries
 
 const versionsCache = new Map();
 const rangesCache   = new Map();
@@ -189,6 +186,48 @@ async function pickFix(name, from, { extraRanges = [], within } = {}) {
     return null;
 }
 
+// Is the tag of the official Node.js image published on Docker Hub, for the platform the image is built for
+async function nodeImageExists(tag) {
+    const url = `${DOCKER_HUB}/repositories/library/node/tags/${tag}`;
+    const response = await fetch(url);
+    if (response.status === 404) {
+        return false;
+    }
+    if (!response.ok) {
+        throw new Error(`${response.status} ${response.statusText}: ${url}`);
+    }
+    const images = (await response.json()).images || [];
+    return images.some(image => image.os === 'linux' && image.architecture === 'amd64');
+}
+
+// The latest Node.js release of the same major version which is newer than `current` and has its image on
+// Docker Hub: { version, security : [versions of the security releases it includes], pending : [newer
+// releases which have no image yet] }. Releases are listed by nodejs.org, which also tells the security ones.
+// An image is published some time after the release (days sometimes), the Dockerfile cannot use it before.
+async function newerNodeRelease(current, tagSuffix) {
+    const response = await fetch(NODE_RELEASES);
+    if (!response.ok) {
+        throw new Error(`${response.status} ${response.statusText}: ${NODE_RELEASES}`);
+    }
+    const releases = (await response.json())
+        .map(release => ({ version : String(release.version).replace(/^v/, ''), security : Boolean(release.security) }))
+        .filter(release => semver().valid(release.version) &&
+            semver().major(release.version) === semver().major(current) && semver().gt(release.version, current))
+        .sort((a, b) => semver().rcompare(a.version, b.version));
+    const pending = [];
+    for (const release of releases) {
+        if (await nodeImageExists(release.version + tagSuffix)) {
+            return {
+                version  : release.version,
+                security : releases.filter(r => r.security && semver().lte(r.version, release.version)).map(r => r.version),
+                pending
+            };
+        }
+        pending.push(release.version);
+    }
+    return pending.length ? { version : null, security : [], pending } : null;
+}
+
 //endregion
 
 //region Reading reports
@@ -226,16 +265,14 @@ function readScout(file) {
             summary.byType[pkg.type] = (summary.byType[pkg.type] || 0) + 1;
             if (props.fixed_version && props.fixed_version !== 'not fixed') {
                 summary.fixable.push({
-                    id        : result.ruleId,
-                    type      : pkg.type,
-                    name      : pkg.name,
-                    version   : pkg.version,
-                    fixed     : props.fixed_version,
+                    id       : result.ruleId,
+                    type     : pkg.type,
+                    name     : pkg.name,
+                    version  : pkg.version,
+                    fixed    : props.fixed_version,
                     severity,
                     // Scout writes ranges as ">=13.0.5,<=14.0.5"
-                    range     : String(props.affected_version || '').replace(/,/g, ' '),
-                    locations : (result.locations || [])
-                        .map(l => l.physicalLocation && l.physicalLocation.artifactLocation.uri).filter(Boolean)
+                    range    : String(props.affected_version || '').replace(/,/g, ' ')
                 });
             }
         }
@@ -275,111 +312,35 @@ function npmAudit() {
     return audit;
 }
 
-//endregion
-
-//region `global` command
-
-// Runs inside the image, prints every package found under the global node_modules
-const LIST_GLOBAL_PACKAGES = `
-const fs = require('fs'), path = require('path');
-// The image may have no npm, there are no global packages then
-let root = '/usr/local/lib/node_modules';
-try {
-    root = require('child_process').execFileSync('npm', ['root', '-g'], { encoding : 'utf8', stdio : ['ignore', 'pipe', 'ignore'] }).trim();
-} catch (e) {}
-const found = [];
-(function walk(dir) {
-    let names = [];
-    try { names = fs.readdirSync(dir); } catch (e) { return; }
-    for (const name of names) {
-        if (name.startsWith('.')) continue;
-        const full = path.join(dir, name);
-        if (name.startsWith('@')) { walk(full); continue; }
-        try {
-            const pkg = JSON.parse(fs.readFileSync(path.join(full, 'package.json'), 'utf8'));
-            if (pkg.name && pkg.version) found.push({ name : pkg.name, version : pkg.version, path : full });
-        } catch (e) {}
-        walk(path.join(full, 'node_modules'));
-    }
-})(root);
-console.log(JSON.stringify(found));
-`;
-
-// npm packages listed in an SPDX SBOM of the image (`docker scout sbom --format spdx`), with the directory
-// each one is installed to: [{ name, version, path }]
-function sbomNpmPackages(file) {
-    const sbom = readJson(file);
-    const files = new Map((sbom.files || []).map(f => [f.SPDXID, f.fileName]));
-    const manifests = new Map();
-    for (const relationship of sbom.relationships || []) {
-        const fileName = files.get(relationship.relatedSpdxElement);
-        if (fileName && fileName.endsWith('package.json')) {
-            manifests.set(relationship.spdxElementId, [...(manifests.get(relationship.spdxElementId) || []), fileName]);
-        }
-    }
-    const packages = [];
-    for (const entry of sbom.packages || []) {
-        const ref = (entry.externalRefs || []).find(r => r.referenceType === 'purl');
-        const purl = parsePurl(ref && ref.referenceLocator);
-        if (purl && purl.type === 'npm') {
-            for (const fileName of manifests.get(entry.SPDXID) || []) {
-                packages.push({
-                    name    : purl.name,
-                    version : purl.version,
-                    path    : '/' + path.posix.dirname(fileName.replace(/^\/+/, ''))
-                });
-            }
-        }
-    }
-    return packages;
+// "node_modules/a/node_modules/@scope/b" -> "@scope/b"
+function nodeName(key) {
+    return key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length);
 }
 
-async function commandGlobal(args) {
-    if ((!args.image && !args.sbom) || !args.out) {
-        throw new Error('Usage: global (--image <image> [--platform <platform>] | --sbom <spdx file>) --out <file>');
-    }
-    let packages;
-    if (args.sbom) {
-        // No need to pull and start the image when its SBOM is at hand
-        packages = sbomNpmPackages(args.sbom).filter(pkg => pkg.path.startsWith(GLOBAL_PATH));
-        args.image = args.sbom;
-    }
-    else {
-        const dockerArgs = ['run', '--rm', '--entrypoint', 'node'];
-        if (args.platform) {
-            dockerArgs.push('--platform', args.platform);
+// Packages which have another version in the second lockfile: [{ name, from, to, level, dev }]
+function lockfileChanges(before, after) {
+    const changes = new Map();
+    for (const [key, node] of Object.entries(after.packages || {})) {
+        const previous = (before.packages || {})[key];
+        if (!key || !previous || !previous.version || !node.version || previous.version === node.version) {
+            continue;
         }
-        packages = JSON.parse(run('docker', [...dockerArgs, args.image, '-e', LIST_GLOBAL_PACKAGES]));
+        const name = nodeName(key);
+        const id = `${name}@${previous.version}>${node.version}`;
+        const entry = changes.get(id) || {
+            name,
+            from  : previous.version,
+            to    : node.version,
+            level : semver().valid(previous.version) && semver().valid(node.version)
+                ? (semver().gt(node.version, previous.version) ? updateLevel(previous.version, node.version) : 'major')
+                : 'major',
+            dev   : true
+        };
+        // Used by the server when at least one copy is not a development dependency
+        entry.dev = entry.dev && Boolean(node.dev);
+        changes.set(id, entry);
     }
-
-    const request = {};
-    for (const pkg of packages) {
-        (request[pkg.name] = request[pkg.name] || []).includes(pkg.version) || request[pkg.name].push(pkg.version);
-    }
-    const advisories = await bulkAdvisories(request);
-
-    const findings = [];
-    for (const pkg of packages) {
-        const hits = (advisories[pkg.name] || [])
-            .filter(a => semver().validRange(a.vulnerable_versions) && semver().satisfies(pkg.version, a.vulnerable_versions));
-        if (hits.length) {
-            const fix = await pickFix(pkg.name, pkg.version);
-            findings.push({
-                name     : pkg.name,
-                version  : pkg.version,
-                path     : pkg.path,
-                severity : normalizeSeverity(hits.map(a => normalizeSeverity(a.severity))
-                    .sort((a, b) => SEVERITIES.indexOf(a) - SEVERITIES.indexOf(b))[0]),
-                titles   : hits.map(a => a.title),
-                urls     : hits.map(a => a.url),
-                ranges   : hits.map(a => a.vulnerable_versions),
-                fixed    : fix && fix.version
-            });
-        }
-    }
-    writeJson(args.out, { image : args.image, packages, findings });
-    console.log(`Global packages in ${args.image}: ${packages.length}, vulnerable: ${findings.length}`);
-    findings.forEach(f => console.log(`  ${f.name}@${f.version} (${f.severity}) -> ${f.fixed || 'no fix'}`));
+    return [...changes.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 //endregion
@@ -387,19 +348,22 @@ async function commandGlobal(args) {
 //region `apply` command
 
 class Patcher {
-    constructor(globalPackages, maxLevel = 'major') {
-        this.pkg            = readJson(PACKAGE_JSON);
-        this.dockerfile     = fs.readFileSync(DOCKERFILE, 'utf8');
-        this.globalPackages = globalPackages || [];
+    constructor(levelLimit = 'major') {
+        this.pkg        = readJson(PACKAGE_JSON);
+        this.dockerfile = fs.readFileSync(DOCKERFILE, 'utf8');
         // Updates above this level are not applied, see `allowed`
-        this.maxLevel       = maxLevel;
-        this.updates        = [];
-        this.manual         = [];
-        this.skipped        = [];
-        this.queue          = [];
+        this.maxLevel   = levelLimit;
+        this.updates    = [];
+        this.manual     = [];
+        this.skipped    = [];
+        this.queue      = [];
         // Packages patched already, a package is reported by several sources
-        this.handled        = new Set();
+        this.handled    = new Set();
         this.reloadLock();
+    }
+
+    reloadLock() {
+        this.lock = readJson(PACKAGE_LOCK, { packages : {} });
     }
 
     // Is the fix within the allowed update level. When it is not, it is remembered as skipped
@@ -413,10 +377,6 @@ class Patcher {
             console.log(`  skipped: ${name} ${from} -> ${fix.version} [${fix.level}] (${reason})`);
         }
         return false;
-    }
-
-    reloadLock() {
-        this.lock = readJson(PACKAGE_LOCK, { packages : {} });
     }
 
     record(where, name, from, to, reason, level = 'patch') {
@@ -443,6 +403,46 @@ class Patcher {
         }
     }
 
+    //region Dockerfile
+
+    // Node.js comes from the official image, the tag has its exact version: FROM node:24.22.3-trixie-slim AS node
+    async patchNode() {
+        // 1: "FROM node:", 2: version, 3: the rest of the tag ("-trixie-slim"), 4: " AS node"
+        const match = /^(FROM node:)(\d+\.\d+\.\d+)(-\S+)( AS node)$/m.exec(this.dockerfile);
+        if (!match) {
+            return this.addManual('Node.js version is not found in the Dockerfile (`FROM node:<version>-... AS node`), it is not updated');
+        }
+        let release;
+        try {
+            release = await newerNodeRelease(match[2], match[3]);
+        }
+        catch (e) {
+            // Not a reason to give up the rest
+            return console.warn(`  Node.js releases or images are not available, Node.js is not updated: ${e.message}`);
+        }
+        if (!release) {
+            return;
+        }
+        if (release.pending.length) {
+            // Nothing to do about it, the next runs take the release when its image is published
+            console.log(`  Node.js ${release.pending.join(', ')} is released, node:${release.pending[0]}${match[3]} is not on Docker Hub yet`);
+        }
+        if (!release.version) {
+            return;
+        }
+        const fix = { version : release.version, level : updateLevel(match[2], release.version) };
+        const reason = release.security.length
+            ? `includes Node.js security release${release.security.length > 1 ? 's' : ''} ${release.security.join(', ')}`
+            : 'new Node.js release';
+        if (!this.allowed('node', match[2], fix, reason)) {
+            return;
+        }
+        this.dockerfile = this.dockerfile.replace(match[0], `${match[1]}${fix.version}${match[3]}${match[4]}`);
+        this.record('Dockerfile', 'node', match[2], fix.version, reason, fix.level);
+    }
+
+    //endregion
+
     //region package.json
 
     directSection(name) {
@@ -450,14 +450,16 @@ class Patcher {
             .find(section => this.pkg[section] && this.pkg[section][name]);
     }
 
-    // Exact pins of the package in `overrides`, on any level: [{ holder, key, version, label }]
+    // Versions pinned in `overrides`, on any level: an exact version, or a ~ or ^ range.
+    // [{ holder, key, raw, prefix, version, label }]
     overridePins(name, holder = this.pkg.overrides || {}, trail = []) {
         const pins = [];
         for (const [key, value] of Object.entries(holder)) {
             const isTarget = key === name || (key === '.' && trail[trail.length - 1] === name);
             if (typeof value === 'string') {
-                if (isTarget && semver().valid(value)) {
-                    pins.push({ holder, key, version : value, label : [...trail, key].join(' > ') });
+                const match = /^([~^]?)(\d+\.\d+\.\d+\S*)$/.exec(value);
+                if (isTarget && match && semver().valid(match[2])) {
+                    pins.push({ holder, key, raw : value, prefix : match[1], version : match[2], label : [...trail, key].join(' > ') });
                 }
             }
             else if (value && typeof value === 'object') {
@@ -488,7 +490,7 @@ class Patcher {
                 const candidate = (dir ? `${dir}/` : '') + `node_modules/${name}`;
                 if (this.lock.packages[candidate]) {
                     if (candidate === node) {
-                        result.add(key === '' ? '' : key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length));
+                        result.add(key === '' ? '' : nodeName(key));
                     }
                     break;
                 }
@@ -514,7 +516,7 @@ class Patcher {
         }
         this.pkg[section][name] = prefix + fix.version;
         this.record(`package.json ${section}`, name, spec, prefix + fix.version, reason, fix.level);
-        this.queue.push({ scope : 'app', name, version : fix.version });
+        this.queue.push({ name, version : fix.version });
     }
 
     // Makes sure the app does not install the vulnerable version of a transitive dependency
@@ -528,23 +530,25 @@ class Patcher {
         }
         this.pkg.overrides = this.pkg.overrides || {};
 
-        // 1. The version is pinned by an existing override: bump the pin
-        const pins = this.overridePins(name).filter(pin => pin.version === version);
+        // 1. An existing override allows the vulnerable version: move it
+        const pins = this.overridePins(name).filter(pin => semver().satisfies(version, pin.raw));
         if (pins.length) {
             for (const pin of pins) {
-                pin.holder[pin.key] = fix.version;
-                this.record('package.json overrides', pin.label, version, fix.version, reason, fix.level);
+                pin.holder[pin.key] = pin.prefix + fix.version;
+                this.record('package.json overrides', pin.label, pin.raw, pin.prefix + fix.version, reason, fix.level);
             }
         }
         else {
+            // New overrides allow patch updates, they are applied by `npm update`
+            const value       = `~${fix.version}`;
             const instances   = this.lockInstances(name);
             const sameMajor   = instances.every(i => semver().major(i.version) === semver().major(version));
             const hasTopLevel = Object.prototype.hasOwnProperty.call(this.pkg.overrides, name);
 
             // 2. Every installed copy is on the same major: one override for all of them
             if (sameMajor && !hasTopLevel) {
-                this.pkg.overrides[name] = fix.version;
-                this.record('package.json overrides', name, null, fix.version, `${reason}, was ${version}`, fix.level);
+                this.pkg.overrides[name] = value;
+                this.record('package.json overrides', name, null, value, `${reason}, was ${version}`, fix.level);
             }
             // 3. Several majors are installed: override only for the packages using the vulnerable copy
             else {
@@ -558,20 +562,20 @@ class Patcher {
                 for (const parent of parents) {
                     const current = this.pkg.overrides[parent];
                     const holder = typeof current === 'string' ? { '.' : current } : (current || {});
-                    holder[name] = fix.version;
+                    holder[name] = value;
                     this.pkg.overrides[parent] = holder;
-                    this.record('package.json overrides', `${parent} > ${name}`, null, fix.version, `${reason}, was ${version}`, fix.level);
+                    this.record('package.json overrides', `${parent} > ${name}`, null, value, `${reason}, was ${version}`, fix.level);
                 }
             }
         }
-        this.queue.push({ scope : 'app', name, version : fix.version });
+        this.queue.push({ name, version : fix.version });
     }
 
-    async patchApp(name, version, nodes, extraRanges, reason) {
-        if (this.handled.has(`app:${name}@${version}`)) {
+    async patch(name, version, nodes, extraRanges, reason) {
+        if (this.handled.has(`${name}@${version}`)) {
             return;
         }
-        this.handled.add(`app:${name}@${version}`);
+        this.handled.add(`${name}@${version}`);
         const section = this.directSection(name);
         if (section) {
             await this.bumpDirect(name, section, version, extraRanges, reason);
@@ -581,63 +585,15 @@ class Patcher {
         }
     }
 
-    //endregion
-
-    //region Dockerfile
-
-    // npm packages replaced in the image manually: curl .../<name>/-/<basename>-<version>.tgz
-    dockerSwap(name) {
-        const escaped = name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-        const base = name.split('/').pop().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regexp = new RegExp(`(registry\\.npmjs\\.org/${escaped}/-/${base}-)(\\d+\\.\\d+\\.\\d+[^/\\s]*?)(\\.tgz)`);
-        const match = regexp.exec(this.dockerfile);
-        return match && { regexp, version : match[2] };
-    }
-
-    async patchGlobal(name, version, extraRanges, reason) {
-        if (this.handled.has(`global:${name}@${version}`)) {
-            return;
-        }
-        this.handled.add(`global:${name}@${version}`);
-        const swap = this.dockerSwap(name);
-        if (!swap) {
-            const fix = await pickFix(name, version, { extraRanges });
-            return this.addManual(`Global \`${name}@${version}\` (bundled with npm in the image) is vulnerable` +
-                (fix ? `, fixed in ${fix.version}` : ', no fixed release yet') +
-                '. It is not swapped in the Dockerfile: update npm there or add a swap for it');
-        }
-        if (!await isVulnerable(name, swap.version, extraRanges)) {
-            // Dockerfile already has a fixed version, the scanned image is just older
-            return;
-        }
-        const fix = await pickFix(name, swap.version, { extraRanges });
-        if (!fix) {
-            return this.addManual(`Global \`${name}@${swap.version}\` is vulnerable and has no fixed release yet`);
-        }
-        if (!this.allowed(name, swap.version, fix, reason)) {
-            return;
-        }
-        this.setDockerSwap(name, swap, fix.version, reason, fix.level);
-    }
-
-    setDockerSwap(name, swap, version, reason, level) {
-        this.dockerfile = this.dockerfile.replace(swap.regexp, `$1${version}$3`);
-        this.record('Dockerfile npm swap', name, swap.version, version, reason, level);
-        this.queue.push({ scope : 'global', name, version });
-    }
-
-    //endregion
-
-    // A bumped package may require newer versions of packages which are pinned next to it
+    // A bumped package may require newer versions of packages which are pinned in `overrides` too
     async cascade() {
         const seen = new Set();
         while (this.queue.length) {
-            const { scope, name, version } = this.queue.shift();
-            const id = `${scope}:${name}@${version}`;
-            if (seen.has(id)) {
+            const { name, version } = this.queue.shift();
+            if (seen.has(`${name}@${version}`)) {
                 continue;
             }
-            seen.add(id);
+            seen.add(`${name}@${version}`);
             // npm may wrap the result of an exact version query into an array
             const dependencies = [].concat(npmView(`${name}@${version}`, 'dependencies') || {}).pop() || {};
             for (const [dep, range] of Object.entries(dependencies)) {
@@ -645,52 +601,26 @@ class Patcher {
                     continue;
                 }
                 const reason = `required by ${name}@${version} (${range})`;
-                if (scope === 'app') {
-                    for (const pin of this.overridePins(dep)) {
-                        // Pins for another major belong to other packages
-                        if (!semver().satisfies(pin.version, range) && semver().intersects(`^${pin.version}`, range)) {
-                            const fix = await pickFix(dep, pin.version, { within : range });
-                            if (fix && !this.allowed(dep, pin.version, fix, reason)) {
-                                continue;
-                            }
-                            if (fix) {
-                                pin.holder[pin.key] = fix.version;
-                                this.record('package.json overrides', pin.label, pin.version, fix.version, reason, fix.level);
-                                this.queue.push({ scope, name : dep, version : fix.version });
-                            }
-                            else {
-                                this.addManual(`Override \`${pin.label}\` ${pin.version} does not satisfy ${reason}, no suitable release found`);
-                            }
-                        }
+                for (const pin of this.overridePins(dep)) {
+                    // Pins for another major belong to other packages
+                    if (semver().intersects(pin.raw, range) || !semver().intersects(`^${pin.version}`, range)) {
+                        continue;
                     }
-                }
-                else {
-                    const swap = this.dockerSwap(dep);
-                    if (swap) {
-                        if (!semver().satisfies(swap.version, range)) {
-                            const fix = await pickFix(dep, swap.version, { within : range });
-                            if (fix && !this.allowed(dep, swap.version, fix, reason)) {
-                                continue;
-                            }
-                            if (fix) {
-                                this.setDockerSwap(dep, swap, fix.version, reason, fix.level);
-                            }
-                            else {
-                                this.addManual(`Dockerfile swap of \`${dep}\` ${swap.version} does not satisfy ${reason}, no suitable release found`);
-                            }
-                        }
+                    const fix = await pickFix(dep, pin.version, { within : range });
+                    if (!fix) {
+                        this.addManual(`Override \`${pin.label}\` ${pin.raw} does not satisfy ${reason}, no suitable release found`);
                     }
-                    else {
-                        // Not swapped: npm's own copy has to satisfy the range
-                        const bundled = this.globalPackages.find(p => p.name === dep && p.path.endsWith(`npm/node_modules/${dep}`));
-                        if (bundled && !semver().satisfies(bundled.version, range)) {
-                            this.addManual(`Global \`${dep}@${bundled.version}\` bundled with npm does not satisfy ${reason}: add a swap for it to the Dockerfile`);
-                        }
+                    else if (this.allowed(dep, pin.version, fix, reason)) {
+                        pin.holder[pin.key] = pin.prefix + fix.version;
+                        this.record('package.json overrides', pin.label, pin.raw, pin.prefix + fix.version, reason, fix.level);
+                        this.queue.push({ name : dep, version : fix.version });
                     }
                 }
             }
         }
     }
+
+    //endregion
 
     save() {
         writeJson(PACKAGE_JSON, this.pkg);
@@ -698,53 +628,61 @@ class Patcher {
     }
 }
 
+function updateLockfile(args) {
+    run('npm', [...args, '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'], { stdio : 'inherit' });
+}
+
 async function commandApply(args) {
     if (!args.dir) {
-        throw new Error('Usage: apply --dir <dir> [--max-level <major|minor|patch>] [--dry-run]');
+        throw new Error('Usage: apply --dir <dir> [--max-level <major|minor|patch>] [--no-refresh] [--dry-run]');
     }
     const levelLimit = args['max-level'] || 'major';
     if (!LEVELS.includes(levelLimit)) {
         throw new Error(`Unknown update level "${levelLimit}", expected one of: ${LEVELS.join(', ')}`);
     }
+    const refresh = !args['no-refresh'];
     fs.mkdirSync(args.dir, { recursive : true });
 
-    const scout        = readScout(path.join(args.dir, 'scout-before.sarif'));
-    const globalReport = readJson(path.join(args.dir, 'global-before.json'), { packages : [], findings : [] });
-    const patcher      = new Patcher(globalReport.packages, levelLimit);
-    const originals    = [PACKAGE_JSON, PACKAGE_LOCK, DOCKERFILE].map(file => [file, fs.readFileSync(file)]);
+    const scout      = readScout(path.join(args.dir, 'scout-before.sarif'));
+    const patcher    = new Patcher(levelLimit);
+    const originals  = [PACKAGE_JSON, PACKAGE_LOCK, DOCKERFILE].map(file => [file, fs.readFileSync(file)]);
+    const lockBefore = patcher.lock;
 
-    const auditBefore = readAudit(npmAudit(), patcher.lock);
-    let auditAfter = auditBefore;
+    const auditBefore = readAudit(npmAudit(), lockBefore);
     writeJson(path.join(args.dir, 'audit-before.json'), auditBefore);
 
-    // Image findings: npm packages of the app and of the global npm
-    console.log('Docker Scout and global packages:');
-    // Scout reports every CVE separately, a package is patched once for all of them
+    console.log('Node.js:');
+    await patcher.patchNode();
+
+    // Latest versions package.json allows. Fixes arrive this way before their advisories are published.
+    if (refresh) {
+        console.log('npm update:');
+        updateLockfile(['update']);
+        patcher.reloadLock();
+    }
+    else {
+        console.log('npm update is skipped');
+    }
+    let auditAfter = refresh ? readAudit(npmAudit(), patcher.lock) : auditBefore;
+
+    // Image findings in npm packages. Scout reports every CVE separately, a package is patched once for all
+    console.log('Docker Scout:');
     const scoutPackages = new Map();
     for (const finding of (scout ? scout.fixable : []).filter(f => f.type === 'npm')) {
         const key = `${finding.name}@${finding.version}`;
-        const entry = scoutPackages.get(key) ||
-            { name : finding.name, version : finding.version, ids : [], ranges : [], locations : [] };
+        const entry = scoutPackages.get(key) || { name : finding.name, version : finding.version, ids : [], ranges : [] };
         entry.ids.push(finding.id);
         if (semver().validRange(finding.range)) {
             entry.ranges.push(finding.range);
         }
-        entry.locations.push(...finding.locations);
         scoutPackages.set(key, entry);
     }
     for (const entry of scoutPackages.values()) {
-        const reason = entry.ids[0] + (entry.ids.length > 1 ? ` and ${entry.ids.length - 1} more` : '') + ' (Docker Scout)';
-        const inGlobal = entry.locations.some(l => l.includes(GLOBAL_PATH));
-        const inApp = entry.locations.some(l => l.includes(APP_PATH)) || !inGlobal;
-        if (inApp) {
-            await patcher.patchApp(entry.name, entry.version, [], entry.ranges, reason);
+        // The published image may be older than the lockfile, the version may be gone already
+        if (patcher.lockInstances(entry.name).some(instance => instance.version === entry.version)) {
+            const reason = entry.ids[0] + (entry.ids.length > 1 ? ` and ${entry.ids.length - 1} more` : '') + ' (Docker Scout)';
+            await patcher.patch(entry.name, entry.version, [], entry.ranges, reason);
         }
-        if (inGlobal) {
-            await patcher.patchGlobal(entry.name, entry.version, entry.ranges, reason);
-        }
-    }
-    for (const finding of globalReport.findings) {
-        await patcher.patchGlobal(finding.name, finding.version, finding.ranges, `${finding.urls[0]} (global packages audit)`);
     }
     await patcher.cascade();
 
@@ -758,12 +696,7 @@ async function commandApply(args) {
         }
         for (const finding of auditAfter) {
             for (const version of finding.versions) {
-                // Might be handled already by a Scout finding
-                const pinned = patcher.overridePins(finding.name).some(pin => pin.version !== version &&
-                    semver().major(pin.version) === semver().major(version) && semver().gt(pin.version, version));
-                if (!pinned || round > 1) {
-                    await patcher.patchApp(finding.name, version, finding.nodes, finding.ranges, `${finding.urls[0]} (npm audit)`);
-                }
+                await patcher.patch(finding.name, version, finding.nodes, finding.ranges, `${finding.urls[0]} (npm audit)`);
             }
         }
         await patcher.cascade();
@@ -773,7 +706,7 @@ async function commandApply(args) {
             break;
         }
         if (patcher.updates.some(u => u.where.startsWith('package.json'))) {
-            run('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'], { stdio : 'inherit' });
+            updateLockfile(['install']);
             patcher.reloadLock();
         }
         auditAfter = readAudit(npmAudit(), patcher.lock);
@@ -782,14 +715,31 @@ async function commandApply(args) {
         }
     }
 
+    // Every package which got another version, whatever the reason
+    const advisoryNames = new Set([...auditBefore, ...scoutPackages.values()].map(f => f.name));
+    const packages = lockfileChanges(lockBefore, patcher.lock)
+        .map(change => ({ ...change, advisory : advisoryNames.has(change.name) }));
+
+    // What the workflow should give up next when the image does not build with these changes:
+    // first the general update of the lockfile, then major updates, then minor ones
+    const applied = patcher.updates.length ? maxLevel(...patcher.updates.map(u => u.level)) : 'none';
+    let fallback = null;
+    if (refresh && packages.length) {
+        fallback = `--no-refresh --max-level ${levelLimit}`;
+    }
+    else if (applied === 'major' || applied === 'minor') {
+        fallback = `${refresh ? '' : '--no-refresh '}--max-level ${applied === 'major' ? 'minor' : 'patch'}`;
+    }
+
     writeJson(path.join(args.dir, 'audit-after.json'), auditAfter);
     writeJson(path.join(args.dir, 'updates.json'), {
         updates  : patcher.updates,
         manual   : patcher.manual,
         skipped  : patcher.skipped,
-        // The biggest update applied: the next level to give up when the image does not build
-        level    : patcher.updates.length ? maxLevel(...patcher.updates.map(u => u.level)) : 'none',
-        maxLevel : patcher.maxLevel
+        packages,
+        refresh,
+        maxLevel : patcher.maxLevel,
+        fallback
     });
 
     if (args['dry-run']) {
@@ -798,23 +748,30 @@ async function commandApply(args) {
     }
 
     const scoutFixable = scout ? scout.fixable.length : 0;
-    console.log(`Updates: ${patcher.updates.length}, manual actions: ${patcher.manual.length}, ` +
-        `npm audit: ${auditBefore.length} -> ${auditAfter.length}`);
-    setOutput('updates', patcher.updates.length);
+    console.log(`Updates: ${patcher.updates.length}, packages changed in package-lock.json: ${packages.length}, ` +
+        `manual actions: ${patcher.manual.length}, npm audit: ${auditBefore.length} -> ${auditAfter.length}`);
+    setOutput('updates', patcher.updates.length + packages.length);
     // Is there anything to rebuild the image for
-    setOutput('work', scoutFixable + auditBefore.length + globalReport.findings.length + patcher.updates.length > 0);
+    setOutput('work', scoutFixable + auditBefore.length + patcher.updates.length + packages.length > 0);
 }
 
 //endregion
 
 //region `report` command
 
+const LEVEL_MARKS = { major : ':rotating_light: **MAJOR**', minor : ':warning: minor', patch : 'patch' };
+
 function severityLine(bySeverity) {
     const parts = SEVERITIES.filter(s => bySeverity[s]).map(s => `${bySeverity[s]} ${s}`);
     return parts.length ? parts.join(', ') : 'none';
 }
 
-function stateSection(lines, { image, scout, audit, globalReport }) {
+// A package can have a lot of advisories, the first ones are enough to find the rest
+function shortList(items, max = 3) {
+    return items.slice(0, max).join(' ') + (items.length > max ? ` and ${items.length - max} more` : '');
+}
+
+function stateSection(lines, { image, scout, audit }) {
     if (image) {
         lines.push(`Image: \`${image}\``, '');
     }
@@ -825,15 +782,8 @@ function stateSection(lines, { image, scout, audit, globalReport }) {
     else {
         lines.push('| Docker Scout (image) | not scanned | - |');
     }
-    lines.push(`| npm audit (package-lock.json) | ${audit.length} | ${audit.length} |`);
-    if (globalReport) {
-        lines.push(`| Global npm packages in the image (${globalReport.packages.length}) | ${globalReport.findings.length} | ${globalReport.findings.filter(f => f.fixed).length} |`);
-    }
-    lines.push('');
+    lines.push(`| npm audit (package-lock.json) | ${audit.length} | ${audit.length} |`, '');
 
-    // A package can have a lot of advisories, the first ones are enough to find the rest
-    const shortList = (items, max = 3) => items.slice(0, max).join(' ') +
-        (items.length > max ? ` and ${items.length - max} more` : '');
     const rows = [];
     // Scout reports every CVE separately, one row per package here
     const scoutPackages = new Map();
@@ -854,14 +804,52 @@ function stateSection(lines, { image, scout, audit, globalReport }) {
     for (const f of audit) {
         rows.push(`| npm audit | \`${f.name}\` | ${f.versions.join(', ')} | | ${f.severity} | ${shortList(f.urls)} |`);
     }
-    for (const f of globalReport ? globalReport.findings : []) {
-        rows.push(`| Global packages | \`${f.name}\` | ${f.version} | ${f.fixed || 'no fix'} | ${f.severity} | ${shortList(f.urls)} |`);
-    }
     if (rows.length) {
         lines.push('| Found by | Package | Installed | Fixed in | Severity | Advisory |', '|---|---|---|---|---|---|', ...rows, '');
     }
     else {
-        lines.push('Nothing to patch.', '');
+        lines.push('No known vulnerabilities with a fix available.', '');
+    }
+}
+
+function packagesSection(lines, packages) {
+    lines.push('### Packages in package-lock.json', '');
+    if (!packages.length) {
+        return lines.push('No package got another version.', '');
+    }
+    const counts = LEVELS.map(level => [level, packages.filter(p => p.level === level).length]).filter(([, count]) => count);
+    lines.push(`${packages.length} package${packages.length === 1 ? '' : 's'} updated: ` +
+        counts.map(([level, count]) => `${count} ${level}`).join(', ') + '. ' +
+        `${packages.filter(p => !p.dev).length} of them are used by the server, the rest are development dependencies ` +
+        'which are not in the Docker image.', '');
+
+    const head = ['| Package | From | To | Update | Used by | Known advisory |', '|---|---|---|---|---|---|'];
+    // Packages of one scope which are released together (@babel/*, binaries of sharp for every platform)
+    // take one row
+    const rows = list => {
+        const groups = new Map();
+        for (const p of list) {
+            const scope = p.name.startsWith('@') ? p.name.split('/')[0] : null;
+            const key = scope ? [scope, p.from, p.to, p.dev, p.advisory].join('|') : p.name + p.from;
+            groups.set(key, [...(groups.get(key) || []), p]);
+        }
+        return [...groups.values()].map(group => {
+            const p = group[0];
+            const name = group.length > 3
+                ? `\`${p.name.split('/')[0]}/*\` (${group.length} packages)`
+                : group.map(g => `\`${g.name}\``).join(', ');
+            return `| ${name} | ${p.from} | ${p.to} | ${LEVEL_MARKS[p.level]} | ${p.dev ? 'development' : 'server'} | ${p.advisory ? 'yes' : 'not published'} |`;
+        });
+    };
+    // What deserves a look goes first, the long tail is folded
+    const important = packages.filter(p => !p.dev || p.advisory || p.level !== 'patch');
+    const rest = packages.filter(p => !important.includes(p));
+    if (important.length) {
+        lines.push(...head, ...rows(important), '');
+    }
+    if (rest.length) {
+        lines.push(`<details><summary>${rest.length} patch update${rest.length === 1 ? '' : 's'} of development dependencies</summary>`, '',
+            ...head, ...rows(rest), '', '</details>', '');
     }
 }
 
@@ -871,26 +859,38 @@ function commandReport(args) {
     }
     const file = name => path.join(args.dir, name);
     const before = {
-        image        : args['image-before'],
-        scout        : readScout(file('scout-before.sarif')),
-        audit        : readJson(file('audit-before.json'), []),
-        globalReport : readJson(file('global-before.json'), null)
+        image : args['image-before'],
+        scout : readScout(file('scout-before.sarif')),
+        audit : readJson(file('audit-before.json'), [])
     };
     const built = fs.existsSync(file('scout-after.sarif'));
     const after = {
-        image        : args['image-after'],
-        scout        : readScout(file('scout-after.sarif')),
-        audit        : readJson(file('audit-after.json'), []),
-        globalReport : readJson(file('global-after.json'), null)
+        image : args['image-after'],
+        scout : readScout(file('scout-after.sarif')),
+        audit : readJson(file('audit-after.json'), [])
     };
-    const { updates, manual, skipped = [] } = readJson(file('updates.json'), { updates : [], manual : [] });
+    const { updates, manual, skipped = [], packages = [], refresh = true } =
+        readJson(file('updates.json'), { updates : [], manual : [] });
+
     // Updates given up because the image did not build with them, see the build step of the workflow
     for (const skip of skipped) {
         manual.push(`\`${skip.name}\` ${skip.from} → ${skip.to} is a **${skip.level}** update and it was **not applied**: ` +
-            `the image does not build or the tests fail with it, see the log of the workflow run. Fixes ${skip.reason}`);
+            `the image does not build or the tests fail with it, see the log of the workflow run. Reason for the update: ${skip.reason}`);
+    }
+    if (!refresh) {
+        manual.push('Packages were **not updated** to the latest versions package.json allows (`npm update`): the image ' +
+            'does not build or the tests fail with them, see the log of the workflow run. Only packages with a known ' +
+            'advisory are updated.');
     }
 
-    const level = updates.length ? maxLevel(...updates.map(u => u.level)) : 'none';
+    // What raises the level of the pull request: changes of package.json and Dockerfile, and packages used by
+    // the server. Development dependencies are not in the image and the tests cover them, type declarations
+    // (@types) have no code.
+    const levels = [
+        ...updates.map(u => u.level),
+        ...packages.filter(p => !p.dev && !p.name.startsWith('@types/')).map(p => p.level)
+    ];
+    const level = levels.length ? maxLevel(...levels) : (packages.length ? 'patch' : 'none');
     const lines = [];
     if (level === 'major') {
         lines.push('> [!CAUTION]', '> **This pull request contains MAJOR version updates. They may break the server: test it manually before merging.**', '');
@@ -901,16 +901,16 @@ function commandReport(args) {
     lines.push('## Initial state', '');
     stateSection(lines, before);
 
-    lines.push('## Updates applied', '');
+    lines.push('## Updates applied', '', '### package.json and Dockerfile', '');
     if (updates.length) {
-        const marks = { major : ':rotating_light: **MAJOR**', minor : ':warning: minor', patch : 'patch' };
         lines.push('| Where | Package | From | To | Update | Reason |', '|---|---|---|---|---|---|');
-        updates.forEach(u => lines.push(`| ${u.where} | \`${u.name}\` | ${u.from || '-'} | ${u.to} | ${marks[u.level]} | ${u.reason} |`));
+        updates.forEach(u => lines.push(`| ${u.where} | \`${u.name}\` | ${u.from || '-'} | ${u.to} | ${LEVEL_MARKS[u.level]} | ${u.reason} |`));
         lines.push('');
     }
     else {
-        lines.push('No changes to package.json or Dockerfile.', '');
+        lines.push('No changes.', '');
     }
+    packagesSection(lines, packages);
 
     lines.push('## New state', '');
     let fixableAfter = 0;
@@ -918,8 +918,7 @@ function commandReport(args) {
     if (built) {
         lines.push('Image rebuilt without cache from this branch, tests passed during the build.', '');
         stateSection(lines, after);
-        fixableAfter = after.scout.fixable.length + after.audit.length +
-            (after.globalReport ? after.globalReport.findings.length : 0);
+        fixableAfter = after.scout.fixable.length + after.audit.length;
         // System packages are upgraded by `apt-get upgrade` in the Dockerfile, a rebuild is enough for them
         const left = new Set(after.scout.fixable.map(f => `${f.id}:${f.name}`));
         rebuildFixed = before.scout ? before.scout.fixable.filter(f => f.type !== 'npm' && !left.has(`${f.id}:${f.name}`)).length : 0;
@@ -928,17 +927,19 @@ function commandReport(args) {
         }
     }
     else {
-        lines.push('The image was not rebuilt, nothing to patch.', '');
+        lines.push('The image was not rebuilt, nothing to update.', '');
     }
     if (manual.length) {
         lines.push('### Needs manual action', '', ...manual.map(m => `- ${m}`), '');
     }
 
     // Changes when findings or updates change, used to avoid repeating the same notification every day
+    const state = built ? after : before;
     const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
         updates.map(u => [u.where, u.name, u.to]),
+        packages.map(p => [p.name, p.to]),
         manual,
-        (built ? after : before).scout ? (built ? after : before).scout.fixable.map(f => [f.id, f.name, f.version]) : [],
+        state.scout ? state.scout.fixable.map(f => [f.id, f.name, f.version]) : [],
         rebuildFixed
     ])).digest('hex').slice(0, 16);
     lines.push(`<!-- security-patch-fingerprint:${fingerprint} -->`, '');
@@ -946,9 +947,13 @@ function commandReport(args) {
     fs.writeFileSync(file('report.md'), lines.join('\n'));
     console.log(lines.join('\n'));
 
+    // Is a known vulnerability involved, or are these routine updates
+    const security = (before.scout ? before.scout.fixable.length : 0) + before.audit.length > 0 ||
+        updates.some(u => u.name === 'node' && /security/.test(u.reason));
     setOutput('fingerprint', fingerprint);
-    setOutput('updates', updates.length);
+    setOutput('updates', updates.length + packages.length);
     setOutput('level', level);
+    setOutput('kind', security ? 'security' : 'updates');
     setOutput('fixable_after', fixableAfter);
     setOutput('rebuild_fixed', rebuildFixed);
     setOutput('manual', manual.length);
@@ -962,10 +967,9 @@ async function main() {
     const [command, ...rest] = process.argv.slice(2);
     const args = parseArgs(rest);
     switch (command) {
-        case 'global': return commandGlobal(args);
         case 'apply': return commandApply(args);
         case 'report': return commandReport(args);
-        default: throw new Error('Usage: security-patch.js <global|apply|report> [options]');
+        default: throw new Error('Usage: security-patch.js <apply|report> [options]');
     }
 }
 

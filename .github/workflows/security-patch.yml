@@ -3,10 +3,11 @@ name: Security patch
 # Runs every day at midnight UTC, can also be started manually (Actions → Security patch → Run workflow).
 # Order of operations:
 #   1. Docker Scout report for the published image
-#   2. npm audit for the app, advisory check for the npm packages installed globally in the image
-#   3. bump vulnerable packages in package.json (`overrides`) and in the npm swaps of the Dockerfile
+#   2. npm audit for the app
+#   3. updates: Node.js in the Dockerfile, packages in package-lock.json to the latest versions package.json
+#      allows (`npm update`), vulnerable packages in package.json (`overrides`)
 #   4. build the image without cache (tests run during the build)
-#   5. Docker Scout report and global packages check for the new image
+#   5. Docker Scout report for the new image
 #   6. open (or update) a pull request with the report: initial state, updates applied, new state.
 #      When there is nothing to commit but something still needs attention, an issue is opened instead.
 # Details and setup: docs/security-patch.md
@@ -75,7 +76,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       # 1. Initial state. Every release has the SBOM of its image attached: it lists system packages and npm
-      # packages (app and global) of the published image, reports are run on it and the image is not
+      # packages of the published image, reports are run on it and the image is not
       # pulled. Releases made before that have no SBOM, the image itself is scanned then.
       - name: Download SBOM of the published image
         id: sbom
@@ -102,44 +103,35 @@ jobs:
       - name: Check Docker Scout report
         run: test -s "${WORK}/scout-before.sarif" || { echo "::error::Docker Scout did not write a report"; exit 1; }
 
-      - name: Audit global npm packages (published image)
-        run: |
-          if [ "${{ steps.sbom.outputs.found }}" = "true" ]; then
-            node scripts/security-patch.js global --sbom "${WORK}/sbom.spdx.json" --out "${WORK}/global-before.json"
-          else
-            docker pull --quiet "${PUBLISHED_IMAGE}"
-            node scripts/security-patch.js global --image "${PUBLISHED_IMAGE}" --out "${WORK}/global-before.json"
-          fi
-
-      # 2. npm audit + updates in package.json and Dockerfile
-      - name: Audit and patch
+      # 2. npm audit, then updates: Node.js in the Dockerfile, packages in package-lock.json (`npm update`),
+      # vulnerable packages in package.json
+      - name: Audit and update
         id: apply
         run: node scripts/security-patch.js apply --dir "${WORK}"
 
       # 3. Tests run during the build, see `RUN npm run test` in the Dockerfile
-      # A major (or minor) update can break the build or the tests. Then the biggest updates are given up and
-      # the build is repeated: first without major updates, then with patch updates only. What was given up
-      # is listed in the report as needing manual action.
+      # An update can break the build or the tests. Then a part of the updates is given up and the build is
+      # repeated: first without the general update of package-lock.json (`npm update`), then without major
+      # updates, then with patch updates only. The script tells what to give up next. What was given up is
+      # listed in the report as needing manual action.
       - name: Build image without cache
         if: steps.apply.outputs.work == 'true'
         run: |
-          level() { node -p "require('${WORK}/updates.json').level"; }
+          fallback() { node -p "require('${WORK}/updates.json').fallback || ''"; }
 
           if docker build --no-cache --pull --tag "${LOCAL_IMAGE}" .; then
             exit 0
           fi
           while true; do
-            case "$(level)" in
-              major) NEXT=minor ;;
-              minor) NEXT=patch ;;
-              *)
-                echo "::error::The image does not build, and there are no bigger updates left to give up"
-                exit 1
-                ;;
-            esac
-            echo "::warning::The image does not build with $(level) updates, retrying with updates up to ${NEXT} level"
+            NEXT=$(fallback)
+            if [ -z "${NEXT}" ]; then
+              echo "::error::The image does not build, and there are no updates left to give up"
+              exit 1
+            fi
+            echo "::warning::The image does not build with the updates, retrying with: ${NEXT}"
             git checkout -- package.json package-lock.json Dockerfile
-            node scripts/security-patch.js apply --dir "${WORK}" --max-level "${NEXT}"
+            # Word splitting is intended, these are several arguments
+            node scripts/security-patch.js apply --dir "${WORK}" ${NEXT}
             # System packages are fresh after the first attempt, the cache is fine for them now
             if docker build --tag "${LOCAL_IMAGE}" .; then
               exit 0
@@ -157,11 +149,9 @@ jobs:
           summary: false
           write-comment: false
 
-      - name: Audit global npm packages (new image)
+      - name: Check Docker Scout report (new image)
         if: steps.apply.outputs.work == 'true'
-        run: |
-          test -s "${WORK}/scout-after.sarif" || { echo "::error::Docker Scout did not write a report"; exit 1; }
-          node scripts/security-patch.js global --image "${LOCAL_IMAGE}" --out "${WORK}/global-after.json"
+        run: test -s "${WORK}/scout-after.sarif" || { echo "::error::Docker Scout did not write a report"; exit 1; }
 
       - name: Report
         id: report
@@ -181,15 +171,22 @@ jobs:
         if: ${{ !inputs.dry-run && steps.report.outputs.updates != '0' }}
         env:
           LEVEL: ${{ steps.report.outputs.level }}
+          KIND: ${{ steps.report.outputs.kind }}
           BASE: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           FILES="package.json package-lock.json Dockerfile"
 
+          # "Security patches" when a known vulnerability is fixed, "Package updates" for routine updates
+          if [ "${KIND}" = "security" ]; then
+            SUBJECT="Security patches"
+          else
+            SUBJECT="Package updates"
+          fi
           case "${LEVEL}" in
-            major) TITLE="Security patches (MAJOR updates, testing required)" ;;
-            minor) TITLE="Security patches (minor updates, review required)" ;;
-            *)     TITLE="Security patches" ;;
+            major) TITLE="${SUBJECT} (MAJOR updates, testing required)" ;;
+            minor) TITLE="${SUBJECT} (minor updates, review required)" ;;
+            *)     TITLE="${SUBJECT}" ;;
           esac
 
           START_CI=false
@@ -208,7 +205,7 @@ jobs:
             git config user.email 'github-actions[bot]@users.noreply.github.com'
             git checkout -B "${PATCH_BRANCH}"
             git add ${FILES}
-            git commit -m "Security patches"
+            git commit -m "${SUBJECT}"
             git push --force origin "${PATCH_BRANCH}"
           fi
 
