@@ -1,0 +1,12 @@
+{
+  "7.2.4": {
+    "napi-v8-darwin-arm64-unknown.tar.gz": "7be72bd7f533ded1ef7937e7d10a750c4b28ab6eb91c9da8d7648797a194edc6",
+    "napi-v8-darwin-x64-unknown.tar.gz": "49c501e9d0ee6c7e4251734fa5b5e88d66422fb57743479520be1e5d60377d32",
+    "napi-v8-linux-arm64-glibc.tar.gz": "dda0e120c4fca6bf4a32a41eee80235dc01ca9230cb1efa0051134a9e35dedeb",
+    "napi-v8-linux-arm64-musl.tar.gz": "fc701f8af699e87c569934f98192df90c2e6c8c724d5b0885cf3a88eafdb384a",
+    "napi-v8-linux-riscv64-glibc.tar.gz": "e9e13a326493a6f3f2fe7759d08a9b64bc4cd4d7a5fc93baeedb874f95937e24",
+    "napi-v8-linux-x64-glibc.tar.gz": "024e6922ab4a0b22fe5a773bd0e1173ea9a9c3900eceeff7c5236aa847a6bd3f",
+    "napi-v8-linux-x64-musl.tar.gz": "06ccf6cfeb390e90e857c864676cf8000e31e1585876180772cdb8b1b1a48b90",
+    "napi-v8-win32-x64-unknown.tar.gz": "b945bed8d38e3b9761e10aedaba7555042419ba7fb7c77032a378e29488cb938"
+  }
+}

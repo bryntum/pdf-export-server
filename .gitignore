@@ -12,3 +12,6 @@ tmp/
 node_modules/
 !log/config.json
 !.gitkeep
+
+# muhammara binary, downloaded by scripts/install-muhammara.js
+vendor/

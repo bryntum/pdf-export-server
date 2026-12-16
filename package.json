@@ -28,6 +28,8 @@
   },
   "scripts": {
     "start": "node ./src/server.js",
+    "postinstall": "node ./scripts/install-muhammara.js",
+    "install-muhammara": "node ./scripts/install-muhammara.js",
     "test": "node --no-deprecation ./node_modules/jest/bin/jest.js",
     "measure": "node ./src/utils/measure-export-time.js",
     "build": "node ./build.js",
@@ -36,7 +38,7 @@
     "build:macos": "node ./build.js --platform=macos"
   },
   "dependencies": {
-    "@muhammara/native": "~7.2.4",
+    "@muhammara/native-core": "~7.2.4",
     "@types/express": "~5.0.0",
     "body-parser": "~1.20.6",
     "command-line-args": "~6.0.1",
@@ -76,7 +78,7 @@
     "picomatch": "4.0.4",
     "qs": "6.16.1",
     "sharp": "0.35.5",
-    "tar": "7.5.24",
+    "tar": "8.1.5",
     "uuid": "14.0.0",
     "@xmldom/xmldom": "0.9.12",
     "cross-spawn": "7.1.1"
@@ -106,15 +108,12 @@
   },
   "pkg": {
     "assets": [
-      "node_modules/@muhammara/native/binding/napi-v8/muhammara.node"
+      "vendor/muhammara/muhammara.node"
     ],
     "ignore": [
       "**/*.c",
       "**/*.cpp",
       "**/*.h"
     ]
-  },
-  "allowScripts": {
-    "@muhammara/native": true
   }
 }
