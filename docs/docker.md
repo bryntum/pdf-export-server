@@ -2,6 +2,19 @@
 
 Export server can be run as a Docker container. See `Dockerfile` and `docker-compose.yml` in the server directory.
 
+The image is built in stages. Dependencies are installed and the tests are run in a build stage, the published
+image has only what the server needs to run: Debian with Chromium and fonts, the `node` binary, the server and
+its production dependencies. It has no npm, yarn, compilers, development dependencies or tests. If you extend
+the image and need npm, copy it from the official Node.js image of the same version:
+
+```dockerfile
+FROM bryntum/pdf-export-server
+USER root
+COPY --from=node:24-trixie-slim /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
+USER pptruser
+```
+
 ## Starting container
 To start Docker container run this in the export server root directory:
 
