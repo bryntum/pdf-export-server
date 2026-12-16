@@ -1,6 +1,17 @@
 # Based on https://pptr.dev/troubleshooting#running-puppeteer-in-docker
+#
+# Stages:
+#   node    - official Node.js image, the `node` binary and npm are taken from it
+#   runtime - Debian with Chromium, fonts and the `node` binary. Has no npm and no yarn
+#   build   - runtime + npm: installs all dependencies and runs the tests, then keeps production dependencies only
+#   final   - runtime + the server with its production dependencies. This is the published image
+#
+# The tests run on the same system layer which is published (Chromium, fonts, Node.js). What is only needed to
+# install and test (npm, development dependencies, tests) stays in the build stage.
 
-FROM node:24.22.3-trixie-slim
+FROM node:24.22.3-trixie-slim AS node
+
+FROM debian:trixie-slim AS runtime
 
 # Skip Puppeteer's Chrome download - use system Chromium instead
 # Required for arm64 Linux since Chrome for Testing lacks arm64 Linux builds
@@ -10,51 +21,23 @@ ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 # Install system Chromium and dependencies, then upgrade all packages to fix CVEs
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-    # Build tools for native modules
-    build-essential python3 make gcc g++ \
+    # No build tools (build-essential, python3, gcc, g++): every native module the server uses is
+    # downloaded as a prebuilt binary, nothing is compiled when dependencies are installed
     # System Chromium (includes all required dependencies, has arm64 builds)
     chromium \
+    # C++ runtime, required by the `node` binary
+    libstdc++6 \
     # OpenSSL for certificate generation
     openssl \
-    # curl for downloading npm security patches
-    curl ca-certificates \
+    ca-certificates \
     # Fonts for international character support
     fonts-ipafont-gothic fonts-wqy-zenhei fonts-thai-tlwg fonts-kacst-one fonts-freefont-ttf \
     # Upgrade all packages to get security patches (fixes chromium and libpng CVEs)
     && apt-get upgrade -y \
     && rm -rf /var/lib/apt/lists/*
 
-# Upgrade npm to get latest secure version
-# No npm release depends on glob 14 / minimatch 11 yet (npm 12 still wants glob ^13, minimatch ^10), so
-# they are swapped in manually. Both are ESM-only and npm loads them with require(), which needs
-# Node >= 22.12 - fine for this image. They need extra packages npm does not bundle:
-#  - glob 14 needs path-scurry 3
-#  - minimatch 11 needs @isaacs/nonrecursive-glob-match
-# Side effect: `npm ls -g --all` reports glob and minimatch as "invalid"
-# @sigstore/verify, @sigstore/bundle and @sigstore/protobuf-specs are in-range patch updates for npm 12
-RUN npm install -g npm@12.2.2 \
-    && curl -sfL https://registry.npmjs.org/brace-expansion/-/brace-expansion-5.0.13.tgz -o /tmp/brace-expansion.tgz \
-    && curl -sfL https://registry.npmjs.org/glob/-/glob-14.0.6.tgz -o /tmp/glob.tgz \
-    && curl -sfL https://registry.npmjs.org/path-scurry/-/path-scurry-3.0.0.tgz -o /tmp/path-scurry.tgz \
-    && curl -sfL https://registry.npmjs.org/minimatch/-/minimatch-11.0.10.tgz -o /tmp/minimatch.tgz \
-    && curl -sfL https://registry.npmjs.org/@isaacs/nonrecursive-glob-match/-/nonrecursive-glob-match-1.1.0.tgz -o /tmp/nonrecursive-glob-match.tgz \
-    && curl -sfL https://registry.npmjs.org/@sigstore/verify/-/verify-4.1.3.tgz -o /tmp/sigstore-verify.tgz \
-    && curl -sfL https://registry.npmjs.org/@sigstore/bundle/-/bundle-5.0.1.tgz -o /tmp/sigstore-bundle.tgz \
-    && curl -sfL https://registry.npmjs.org/@sigstore/protobuf-specs/-/protobuf-specs-0.5.2.tgz -o /tmp/sigstore-protobuf-specs.tgz \
-    && cd /usr/local/lib/node_modules/npm/node_modules \
-    && rm -rf brace-expansion && tar -xzf /tmp/brace-expansion.tgz && mv package brace-expansion \
-    && rm -rf glob && tar -xzf /tmp/glob.tgz && mv package glob \
-    && rm -rf path-scurry && tar -xzf /tmp/path-scurry.tgz && mv package path-scurry \
-    && rm -rf minimatch && tar -xzf /tmp/minimatch.tgz && mv package minimatch \
-    && rm -rf @isaacs/nonrecursive-glob-match && mkdir -p @isaacs \
-    && tar -xzf /tmp/nonrecursive-glob-match.tgz && mv package @isaacs/nonrecursive-glob-match \
-    && rm -rf @sigstore/verify && tar -xzf /tmp/sigstore-verify.tgz && mv package @sigstore/verify \
-    && rm -rf @sigstore/bundle && tar -xzf /tmp/sigstore-bundle.tgz && mv package @sigstore/bundle \
-    && rm -rf @sigstore/protobuf-specs && tar -xzf /tmp/sigstore-protobuf-specs.tgz && mv package @sigstore/protobuf-specs \
-    && rm /tmp/*.tgz \
-    # Smoke test: fail the build if patched npm cannot load the swapped packages
-    && node -e "process.chdir('/usr/local/lib/node_modules/npm'); for (const p of ['glob', 'minimatch', '@sigstore/verify', 'sigstore']) require(require.resolve(p, { paths: [process.cwd()] }))" \
-    && npm --version
+# Only the `node` binary: npm, npx, corepack and yarn of the Node.js image are not used by the server
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
 # Add user so we don't need --no-sandbox
 RUN groupadd -r pptruser && useradd -r -g pptruser -G audio,video pptruser \
@@ -69,24 +52,50 @@ RUN groupadd -r pptruser && useradd -r -g pptruser -G audio,video pptruser \
 # Run everything after as non-privileged user.
 USER pptruser
 
-COPY --chown=pptruser:pptruser ["package.json", "package-lock.json", "/home/pptruser/"]
-
 WORKDIR /home/pptruser
 
-# npm 12 blocks install scripts of dependencies by default. @muhammara/native downloads its prebuilt binary
-# in an install script, it is allowed by `allowScripts` in package.json
+
+FROM runtime AS build
+
+USER root
+
+# npm of the Node.js image, upgraded to the version used for development.
+# It is not published, so the packages it bundles do not have to be patched here.
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && npm install -g npm@12.2.2 \
+    && npm --version
+
+USER pptruser
+
+COPY --chown=pptruser:pptruser ["package.json", "package-lock.json", "/home/pptruser/"]
+# `postinstall` of the project downloads the prebuilt muhammara binary to /home/pptruser/vendor
+COPY --chown=pptruser:pptruser ["scripts/install-muhammara.js", "/home/pptruser/scripts/"]
+
+# npm 12 blocks install scripts of dependencies by default, no dependency of the server needs one. The muhammara
+# binary is downloaded by scripts/install-muhammara.js
 # Dependencies are installed from package-lock.json, so the image has exactly the versions which were tested
 # and audited. `npm ci` fails when the lockfile does not match package.json (including `overrides`)
-# Clear npm cache at end to prevent stale version info in Docker Scout SBOM
-RUN npm ci \
-    && npm cache clean --force \
-    && rm -rf /home/pptruser/.npm/_logs
+RUN npm ci
 
 COPY --chown=pptruser:pptruser src /home/pptruser/src
 COPY --chown=pptruser:pptruser __tests__ /home/pptruser/__tests__
 COPY --chown=pptruser:pptruser ["app.config.js", "babel.config.js", "/home/pptruser/"]
 
 RUN npm run test
+
+# Development dependencies (jest, babel, pkg) are removed after the tests, the rest goes to the final stage
+RUN npm prune --omit=dev
+
+
+FROM runtime AS final
+
+COPY --from=build --chown=pptruser:pptruser /home/pptruser/node_modules /home/pptruser/node_modules
+# muhammara binary, downloaded when dependencies were installed
+COPY --from=build --chown=pptruser:pptruser /home/pptruser/vendor /home/pptruser/vendor
+COPY --chown=pptruser:pptruser ["package.json", "app.config.js", "/home/pptruser/"]
+COPY --chown=pptruser:pptruser src /home/pptruser/src
 
 EXPOSE 8080 8081
 

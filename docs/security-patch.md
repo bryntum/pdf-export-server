@@ -12,7 +12,9 @@ It never merges or releases anything: publishing the fix is still a manual run o
    the release has no SBOM, the image itself is scanned.
 2. **npm audit** for the app, and an advisory check for the npm packages installed **globally** in the image
    (npm itself and everything it bundles). `npm audit` refuses to run globally, so the script takes the
-   list of those packages from the SBOM and asks the same npm advisory database directly.
+   list of those packages from the SBOM and asks the same npm advisory database directly. The image is built
+   in stages and the published one has no npm (see [Docker](docker.md)), so there are no global packages in
+   it. The check is kept for images published before that, and in case one is added later.
 3. **Updates**, made by [scripts/security-patch.js](../scripts/security-patch.js). `npm audit fix` is not
    used, because it does not touch `overrides`:
    - a vulnerable transitive package gets its `overrides` entry in `package.json` bumped or added,
@@ -62,8 +64,9 @@ The Release workflow generates `sbom.spdx.json` with Docker Scout from the image
 the image is pushed. The file lists everything installed in the image, with versions:
 
 - system (Debian) packages,
-- npm packages of the app (`/home/pptruser/node_modules`),
-- npm packages installed globally (`/usr/local/lib/node_modules`: npm and what it bundles, corepack).
+- npm packages of the app (`/home/pptruser/node_modules`), production dependencies only,
+- npm packages installed globally (`/usr/local/lib/node_modules`), when there are any. Images published
+  before the multi-stage build have npm with everything it bundles and corepack there.
 
 There is no other way to get this list for the exact image, so the release is not made without it: when
 Docker Scout fails, the workflow stops before the image is pushed and nothing is published.
@@ -144,4 +147,6 @@ Scout needs them to log in.
   `package-lock.json` and `Dockerfile`. The SBOM saves pulling and starting the published image.
 - A vulnerable package bundled with npm which is not swapped in the Dockerfile is only reported.
 - The base image tag (`FROM node:...`) is not bumped.
+- Development dependencies are not in the published image, but they are in `package-lock.json`: npm audit
+  reports them and the workflow patches them, so the tests keep running on patched packages.
 - GitHub disables scheduled workflows in a public repository after 60 days without repository activity.

@@ -282,7 +282,11 @@ function npmAudit() {
 // Runs inside the image, prints every package found under the global node_modules
 const LIST_GLOBAL_PACKAGES = `
 const fs = require('fs'), path = require('path');
-const root = require('child_process').execFileSync('npm', ['root', '-g'], { encoding : 'utf8' }).trim();
+// The image may have no npm, there are no global packages then
+let root = '/usr/local/lib/node_modules';
+try {
+    root = require('child_process').execFileSync('npm', ['root', '-g'], { encoding : 'utf8', stdio : ['ignore', 'pipe', 'ignore'] }).trim();
+} catch (e) {}
 const found = [];
 (function walk(dir) {
     let names = [];
