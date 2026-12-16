@@ -8,12 +8,12 @@ never used when the server was running, and now it is not installed:
 
 - The server depends on `@muhammara/native-core` and downloads the same prebuilt `muhammara` binary itself when
   dependencies are installed (`scripts/install-muhammara.js`). `@muhammara/native`, `@mapbox/node-pre-gyp` and
-  `tar` are removed from the dependencies of the server. The downloaded archive is now checked against a SHA-256
-  checksum stored in the repository, which was not done before.
+  `tar` are removed from the dependencies of the server.
 - The Docker image does not contain npm anymore (see below), so the copy of `tar` bundled with npm is gone too.
 
-`tar` remains a dependency of the development tool which builds the executable (`@yao-pkg/pkg`), it is updated
-to 8.1.5 which has no known vulnerabilities. It is not in the Docker image.
+`tar` remains a development dependency: it unpacks the `muhammara` binary when dependencies are installed and
+is used by the tool which builds the executable (`@yao-pkg/pkg`). It is updated to 8.1.x which has no known
+vulnerabilities, and it is not in the Docker image.
 
 ## Docker image
 

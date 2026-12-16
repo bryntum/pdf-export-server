@@ -25,9 +25,9 @@ below detail each aspect of the process, including the tasks performed by the sc
    npm install
    ```
    This also downloads the prebuilt `muhammara` binary for your platform from the
-   [MuhammaraJS releases](https://github.com/julianhille/MuhammaraJS/releases) to `vendor/muhammara` and checks
-   it against a checksum stored in the repository (`scripts/install-muhammara.js`). The server uses it to merge
-   PDF files. Run `npm run install-muhammara` to download it again.
+   [MuhammaraJS releases](https://github.com/julianhille/MuhammaraJS/releases) to `vendor/muhammara`
+   (`scripts/install-muhammara.js`). The server uses it to merge PDF files. Run `npm run install-muhammara` to
+   download it again.
 ---
 
 ## Building the Project

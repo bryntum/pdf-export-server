@@ -71,10 +71,10 @@ USER pptruser
 
 COPY --chown=pptruser:pptruser ["package.json", "package-lock.json", "/home/pptruser/"]
 # `postinstall` of the project downloads the prebuilt muhammara binary to /home/pptruser/vendor
-COPY --chown=pptruser:pptruser ["scripts/install-muhammara.js", "scripts/muhammara-checksums.json", "/home/pptruser/scripts/"]
+COPY --chown=pptruser:pptruser ["scripts/install-muhammara.js", "/home/pptruser/scripts/"]
 
 # npm 12 blocks install scripts of dependencies by default, no dependency of the server needs one. The muhammara
-# binary is downloaded and checked against a pinned checksum by scripts/install-muhammara.js
+# binary is downloaded by scripts/install-muhammara.js
 # Dependencies are installed from package-lock.json, so the image has exactly the versions which were tested
 # and audited. `npm ci` fails when the lockfile does not match package.json (including `overrides`)
 RUN npm ci
