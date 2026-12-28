@@ -9,7 +9,7 @@
 # The tests run on the same system layer which is published (Chromium, fonts, Node.js). What is only needed to
 # install and test (npm, development dependencies, tests) stays in the build stage.
 
-FROM node:24.22.3-trixie-slim AS node
+FROM node:24.24.0-trixie-slim AS node
 
 FROM debian:trixie-slim AS runtime
 
